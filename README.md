@@ -1,2 +1,35 @@
 # fitco-push
-Push-reminder Worker for the FitCo Food and Weight app
+
+The push-reminder Worker for the FitCo Food and Weight app. It sends weigh-in and progress-photo reminders. It's separate from the sign-in Worker (`fitco-auth`) and never touches Google sign-in or the Sheet.
+
+Cloudflare builds and deploys this repo straight from GitHub. **Nothing is pasted into the Cloudflare code editor.**
+
+## One-time setup (Muse)
+
+1. **Create the repo.** Make a new GitHub repo called `fitco-push` and commit these three files to it: `worker.js`, `wrangler.toml` and this `README.md`. Change nothing in them.
+2. **Connect it to Cloudflare.** Go to Cloudflare → **Workers & Pages** → **fitco-push** (the Worker you already created) → **Settings** → **Build** → **Connect** (or **Connect to Git**).
+   - Choose **GitHub**. Authorize Cloudflare if asked, and give it access to the `fitco-push` repo.
+   - Branch: `main`.
+   - Root directory: leave it empty, or `/`.
+   - Build command: leave it empty.
+   - Deploy command: `npx wrangler deploy`. This is the usual default.
+   - Click **Save** or **Connect**.
+3. **Run the first build.** Cloudflare builds right away; if it doesn't, open the **Deployments** tab and click **Retry** or **Deploy**. Wait for it to finish and show Success.
+   - The build sets up three things by itself: the code, the 15-minute schedule, and the `PUSH` storage.
+   - If the build log asks for a KV namespace ID:
+     1. Go to **Storage & Databases → KV → Create**, name it `fitco-push`, and copy its ID.
+     2. In GitHub, edit `wrangler.toml`. Under `binding = "PUSH"`, add the line `id = "PASTE_ID"`, with the copied ID in place of PASTE_ID. Commit, and Cloudflare rebuilds.
+4. **Check it.** Open the Worker's address, for example `https://fitco-push.jsho27.workers.dev`. It should show **ok**. Then open the same address with `/vapid` on the end; it should show `{"publicKey":"B…"}`.
+5. **Point the app at it.** In the `cut-tracker` repo, add one line at the end of `config.js`, using the real address with no slash at the end:
+   `window.CT_CONFIG.PUSH_URL = 'https://fitco-push.jsho27.workers.dev';`
+6. **Turn it on, on the phone.** Open the app and go to **☰ → Admin → Reminders → Turn on phone notifications → Allow → Send a test**.
+
+## Changes later
+Edit `worker.js` in GitHub and commit. Cloudflare redeploys by itself.
+
+## If something goes wrong
+| What you see | What to do |
+|---|---|
+| `/vapid` says the KV namespace PUSH is not bound | The storage didn't attach. Do the KV ID steps under step 3. |
+| The build fails on the cron | Check that `wrangler.toml` still reads exactly `crons = ["*/15 * * * *"]`. |
+| The test works but scheduled reminders never come | Go to Worker → Settings → Trigger Events and check that the `*/15 * * * *` schedule is listed. |

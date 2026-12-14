@@ -1,0 +1,17 @@
+# fitco-push: reminder Worker for the FitCo Food and Weight app.
+# Cloudflare deploys this repo itself (Workers Builds), so nothing is pasted into the dashboard editor.
+name = "fitco-push"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Every 15 minutes: send any weigh-in / photo reminder that is due.
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Storage for phone subscriptions and the push keys.
+# No id here on purpose: on the first deploy Cloudflare creates the namespace by itself.
+# If the build log ever says an id is required, create a KV namespace called fitco-push in the
+# dashboard, copy its ID, and add a line under binding:   id = "THE_32_CHARACTER_ID"
+[[kv_namespaces]]
+binding = "PUSH"
