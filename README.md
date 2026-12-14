@@ -33,4 +33,3 @@ Edit `worker.js` in GitHub and commit. Cloudflare redeploys by itself.
 | `/vapid` says the KV namespace PUSH is not bound | The storage didn't attach. Do the KV ID steps under step 3. |
 | The build fails on the cron | Check that `wrangler.toml` still reads exactly `crons = ["*/15 * * * *"]`. |
 | The test works but scheduled reminders never come | Go to Worker → Settings → Trigger Events and check that the `*/15 * * * *` schedule is listed. |
-
