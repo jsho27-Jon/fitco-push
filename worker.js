@@ -17,6 +17,12 @@
      GET  /next?endpoint=…   → the reminder text for the push that just arrived (asked by the phone)
      POST /read-photo  { kind: "label" | "meal", image: "data:image/jpeg;base64,…", hint }
                        → numbers read from the photo by Google Gemini (needs the GEMINI_API_KEY secret)
+     POST /me          { token, app, sheet }   → { email, admin, flags }  (1.5.9: who is signed in + their feature flags)
+     POST /admin/users { token }               → { users: [...] }        (admins only)
+     POST /admin/flag  { token, email, key, on }  on = true | false | null (null = back to the default)
+
+   Who someone is comes from their own Google sign-in: the app sends its Google access token, and this
+   Worker asks Google Drive whose it is. Nobody can claim to be an admin; the token decides.
 
    Built to serve clients later: every phone that turns notifications on gets its own record. */
 
@@ -42,6 +48,9 @@ export default {
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: 'origin not allowed' }, 403);
       const b = await req.json().catch(() => ({}));
       if (url.pathname === '/read-photo') return json(...(await readPhoto(env, b)));
+      if (url.pathname === '/me') return json(...(await me(env, b)));
+      if (url.pathname === '/admin/users') return json(...(await adminUsers(env, b)));
+      if (url.pathname === '/admin/flag') return json(...(await adminFlag(env, b)));
       if (url.pathname === '/subscribe') {
         if (!b.sub || !b.sub.endpoint || !b.sub.keys) return json({ error: 'missing subscription' }, 400);
         if (!/^https:\/\//.test(b.sub.endpoint)) return json({ error: 'bad endpoint' }, 400);
@@ -181,19 +190,78 @@ async function readPhoto(env, b) {
   if (m[2].length > 4_000_000) return [{ error: 'That photo is too large.' }, 413];
   const day = new Date().toISOString().slice(0, 10), ck = 'ai:' + day, used = Number(await env.PUSH.get(ck)) || 0;
   if (used >= DAILY_LIMIT) return [{ error: 'Daily photo-reading limit reached. Try again tomorrow.' }, 429];
-  await env.PUSH.put(ck, String(used + 1), { expirationTtl: 3 * 86400 });
   const hint = String(b.hint || '').slice(0, 120);
   const body = { contents: [{ role: 'user', parts: [{ text: PROMPTS[kind] + (hint ? `\nContext from the user: ${hint}` : '') }, { inline_data: { mime_type: m[1], data: m[2] } }] }],
     generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMAS[kind] } };
-  const models = [env.GEMINI_MODEL, ...MODELS].filter(Boolean);
-  let last = '';
-  for (const model of [...new Set(models)]) {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: JSON.stringify(body) });
-    if (r.status === 404) { last = model + ' not found'; continue; }      // retired model name: try the next one
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return [{ error: 'Gemini said ' + r.status + (j.error && j.error.message ? ': ' + j.error.message.slice(0, 160) : '') }, 502];
-    const text = (((j.candidates || [])[0] || {}).content || { parts: [] }).parts.map((p) => p.text || '').join('');
-    try { const out = JSON.parse(text); out.model = model; return [out, 200]; } catch (e) { return [{ error: 'Gemini sent back something unreadable. Try again.' }, 502]; }
+  const models = [...new Set([env.GEMINI_MODEL, ...MODELS].filter(Boolean))];
+  /* 1.5.9: a busy model (503), a rate limit (429) or a Google hiccup (500) moves on to the next model, and
+     the whole list gets one more go after a short pause. Only a successful read counts toward the daily limit. */
+  const tried = [];
+  for (let round = 0; round < 2; round++) {
+    if (round) await new Promise((r) => setTimeout(r, 1500));
+    for (const model of models) {
+      let r;
+      try { r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: JSON.stringify(body) }); }
+      catch (e) { tried.push(model + ' unreachable'); continue; }
+      if (r.status === 404) { tried.push(model + ' not found'); continue; }                 // retired model name
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 503 || r.status === 429 || r.status === 500) { tried.push(model + ' ' + r.status); continue; }   // busy: try the next one
+      if (!r.ok) return [{ error: 'Gemini said ' + r.status + (j.error && j.error.message ? ': ' + j.error.message.slice(0, 160) : ''), tried }, 502];
+      const text = (((j.candidates || [])[0] || {}).content || { parts: [] }).parts.map((p) => p.text || '').join('');
+      let out; try { out = JSON.parse(text); } catch (e) { tried.push(model + ' unreadable'); continue; }
+      await env.PUSH.put(ck, String((Number(await env.PUSH.get(ck)) || 0) + 1), { expirationTtl: 3 * 86400 });
+      out.model = model; out.tried = tried; return [out, 200];
+    }
   }
-  return [{ error: 'No Gemini model available (' + last + ').' }, 502];
+  return [{ error: 'Google\'s photo reader is busy right now. Try again in a few minutes.', busy: true, tried }, 503];
+}
+
+/* ---- Who is signed in, admins, and feature flags (1.5.9) ----
+   KV keys:  user:<email>  { email, name, sheet, apps: { tracker, fitness }, first, last }
+             flags:<email> { featureKey: true | false }   (only switches you changed; the rest use the app's default)
+             tok:<hash>    { email, name } for 50 minutes, so Google is asked once per sign-in, not every call.
+   Admins: the emails below, or a comma list in the plain variable ADMIN_EMAILS. */
+const ADMINS = ['jsho27@gmail.com', 'fitco.jbs@gmail.com'];
+const admins = (env) => (env.ADMIN_EMAILS ? String(env.ADMIN_EMAILS).split(',') : ADMINS).map((x) => x.trim().toLowerCase()).filter(Boolean);
+async function whoIs(env, token) {
+  if (!token || typeof token !== 'string' || token.length > 4096) return null;
+  const tk = 'tok:' + await hash(token), have = await env.PUSH.get(tk, 'json'); if (have) return have;
+  const r = await fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)', { headers: { Authorization: 'Bearer ' + token } });
+  if (!r.ok) return null;
+  const j = await r.json().catch(() => ({})), u = j.user || {};
+  if (!u.emailAddress) return null;
+  const who = { email: String(u.emailAddress).toLowerCase(), name: String(u.displayName || '').slice(0, 80) };
+  await env.PUSH.put(tk, JSON.stringify(who), { expirationTtl: 3000 });
+  return who;
+}
+async function me(env, b) {
+  const who = await whoIs(env, b.token); if (!who) return [{ error: 'Sign in again.' }, 401];
+  const uk = 'user:' + who.email, u = (await env.PUSH.get(uk, 'json')) || { email: who.email, first: Date.now(), apps: {} };
+  const now = Date.now(), app = ['tracker', 'fitness'].includes(b.app) ? b.app : null;
+  u.name = who.name || u.name || ''; u.last = now; if (app) u.apps = { ...(u.apps || {}), [app]: now };
+  if (typeof b.sheet === 'string' && /^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]+/.test(b.sheet)) u.sheet = b.sheet.slice(0, 200);
+  await env.PUSH.put(uk, JSON.stringify(u));
+  const flags = (await env.PUSH.get('flags:' + who.email, 'json')) || {};
+  return [{ email: who.email, name: u.name, admin: admins(env).includes(who.email), flags }, 200];
+}
+async function needAdmin(env, b) { const who = await whoIs(env, b.token); return who && admins(env).includes(who.email) ? who : null; }
+async function adminUsers(env, b) {
+  if (!await needAdmin(env, b)) return [{ error: 'Admins only.' }, 403];
+  const users = []; let cursor;
+  do {
+    const page = await env.PUSH.list({ prefix: 'user:', cursor });
+    for (const k of page.keys) { const u = await env.PUSH.get(k.name, 'json'); if (u) users.push({ ...u, flags: (await env.PUSH.get('flags:' + u.email, 'json')) || {}, admin: admins(env).includes(u.email) }); }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  users.sort((a, b2) => (b2.last || 0) - (a.last || 0));
+  return [{ users }, 200];
+}
+async function adminFlag(env, b) {
+  if (!await needAdmin(env, b)) return [{ error: 'Admins only.' }, 403];
+  const email = String(b.email || '').toLowerCase(), key = String(b.key || '');
+  if (!/^[^@\s]+@[^@\s]+$/.test(email) || !/^[a-zA-Z0-9_-]{1,40}$/.test(key)) return [{ error: 'bad request' }, 400];
+  const fk = 'flags:' + email, f = (await env.PUSH.get(fk, 'json')) || {};
+  if (b.on === null || b.on === undefined) delete f[key]; else f[key] = !!b.on;
+  await env.PUSH.put(fk, JSON.stringify(f));
+  return [{ ok: true, flags: f }, 200];
 }
