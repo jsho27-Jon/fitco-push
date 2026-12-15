@@ -15,6 +15,8 @@
      POST /done        { endpoint, kind: "weigh" | "photo", date: "YYYY-MM-DD" }  → skip that reminder today
      POST /test        { endpoint }                  → sends a test reminder now
      GET  /next?endpoint=…   → the reminder text for the push that just arrived (asked by the phone)
+     POST /read-photo  { kind: "label" | "meal", image: "data:image/jpeg;base64,…", hint }
+                       → numbers read from the photo by Google Gemini (needs the GEMINI_API_KEY secret)
 
    Built to serve clients later: every phone that turns notifications on gets its own record. */
 
@@ -39,6 +41,7 @@ export default {
       if (req.method !== 'POST') return json({ error: 'not found' }, 404);
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: 'origin not allowed' }, 403);
       const b = await req.json().catch(() => ({}));
+      if (url.pathname === '/read-photo') return json(...(await readPhoto(env, b)));
       if (url.pathname === '/subscribe') {
         if (!b.sub || !b.sub.endpoint || !b.sub.keys) return json({ error: 'missing subscription' }, 400);
         if (!/^https:\/\//.test(b.sub.endpoint)) return json({ error: 'bad endpoint' }, 400);
@@ -141,3 +144,53 @@ async function signJwt(k, claims) {
 function b64u(bytes) { let s = ''; for (const b of bytes) s += String.fromCharCode(b); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 async function hash(s) { const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(s)))); return [...d].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 40); }
 async function getRec(env, endpoint) { return endpoint ? env.PUSH.get('sub:' + await hash(endpoint), 'json') : null; }
+
+/* ---- Photo reading with Google Gemini (1.5.4) ----
+   Secret GEMINI_API_KEY (Cloudflare → this Worker → Settings → Variables and Secrets → Add → Secret).
+   Optional plain variable GEMINI_MODEL to pick a model; Google retires model names often, so we fall back. */
+const MODELS = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.6-flash'];
+const DAILY_LIMIT = 300;   // photo reads per day for everyone together (cost guard); raise if clients need more
+const NUM = { type: 'NUMBER', nullable: true };
+const SCHEMAS = {
+  label: { type: 'OBJECT', properties: { readable: { type: 'BOOLEAN' }, name: { type: 'STRING' }, brand: { type: 'STRING' }, servingLabel: { type: 'STRING' }, servingGrams: NUM,
+    kcal: NUM, protein: NUM, carbs: NUM, fat: NUM, fiber: NUM, notes: { type: 'STRING' } }, required: ['readable'] },
+  meal: { type: 'OBJECT', properties: { items: { type: 'ARRAY', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, grams: NUM, protein: NUM, carbs: NUM, fat: NUM, fiber: NUM }, required: ['name'] } },
+    confidence: { type: 'STRING', enum: ['low', 'medium', 'high'] }, notes: { type: 'STRING' } }, required: ['items'] }
+};
+const PROMPTS = {
+  label: `This is a photo of a food package's Nutrition Facts panel. Read it exactly as printed.
+Return values PER ONE SERVING as printed on the label (not per container, not per 100 g):
+- servingLabel: the serving size words, e.g. "2/3 cup" or "1 bar".
+- servingGrams: the serving weight in grams if printed (e.g. "2/3 cup (55g)" → 55). If only ml is printed, use the ml number. If no weight is printed, null.
+- kcal: Calories. protein, carbs (Total Carbohydrate), fat (Total Fat), fiber (Dietary Fiber), all in grams.
+- name and brand only if visible on the photo; otherwise empty strings.
+Never guess a number you can't read: use null. Set readable=false if the panel isn't legible.`,
+  meal: `Estimate the food in this meal photo for a calorie and macro tracker.
+List each distinct food as an item with a short plain name, its estimated cooked/served weight in grams, and the protein, carbs, fat and fiber grams for that weight.
+Use typical USDA values. Judge portion sizes from the plate, utensils and hands. Include visible sauces, oils and drinks as their own items.
+confidence: low, medium or high for the overall estimate. notes: one short sentence on anything uncertain (hidden oil, unclear portions).`
+};
+async function readPhoto(env, b) {
+  if (!env.GEMINI_API_KEY) return [{ error: 'Photo reading is not set up: add the GEMINI_API_KEY secret to this Worker.' }, 501];
+  const kind = b.kind === 'meal' ? 'meal' : b.kind === 'label' ? 'label' : null;
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(b.image || ''));
+  if (!kind || !m) return [{ error: 'Send kind "label" or "meal" and a JPEG/PNG photo.' }, 400];
+  if (m[2].length > 4_000_000) return [{ error: 'That photo is too large.' }, 413];
+  const day = new Date().toISOString().slice(0, 10), ck = 'ai:' + day, used = Number(await env.PUSH.get(ck)) || 0;
+  if (used >= DAILY_LIMIT) return [{ error: 'Daily photo-reading limit reached. Try again tomorrow.' }, 429];
+  await env.PUSH.put(ck, String(used + 1), { expirationTtl: 3 * 86400 });
+  const hint = String(b.hint || '').slice(0, 120);
+  const body = { contents: [{ role: 'user', parts: [{ text: PROMPTS[kind] + (hint ? `\nContext from the user: ${hint}` : '') }, { inline_data: { mime_type: m[1], data: m[2] } }] }],
+    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMAS[kind] } };
+  const models = [env.GEMINI_MODEL, ...MODELS].filter(Boolean);
+  let last = '';
+  for (const model of [...new Set(models)]) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: JSON.stringify(body) });
+    if (r.status === 404) { last = model + ' not found'; continue; }      // retired model name: try the next one
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return [{ error: 'Gemini said ' + r.status + (j.error && j.error.message ? ': ' + j.error.message.slice(0, 160) : '') }, 502];
+    const text = (((j.candidates || [])[0] || {}).content || { parts: [] }).parts.map((p) => p.text || '').join('');
+    try { const out = JSON.parse(text); out.model = model; return [out, 200]; } catch (e) { return [{ error: 'Gemini sent back something unreadable. Try again.' }, 502]; }
+  }
+  return [{ error: 'No Gemini model available (' + last + ').' }, 502];
+}
