@@ -86,9 +86,12 @@ async function checkOne(env, key) {
   const rec = await env.PUSH.get(key, 'json'); if (!rec || !rec.settings) return;
   const { date, mins, dow } = localNow(rec.tz), s = rec.settings, sent = rec.sent || {}, done = rec.done || {};
   const due = [];
-  if (s.weigh.on && s.weigh.days.includes(dow) && mins >= hm(s.weigh.time) && sent.weigh !== date && !(s.skipIfDone && done.weigh === date))
+  /* Send only in the hour after the set time. Before 1.5.7 a reminder that was "missed" (e.g. a time already
+     past when the setting was saved) went out at the next 15-minute check, even late at night. */
+  const inWindow = (t) => mins >= hm(t) && mins < hm(t) + 60;
+  if (s.weigh.on && s.weigh.days.includes(dow) && inWindow(s.weigh.time) && sent.weigh !== date && !(s.skipIfDone && done.weigh === date))
     due.push(['weigh', { title: 'Time to weigh in', body: 'Fasted, after the bathroom, before food.', url: APP_URL + '#remind=weigh', tag: 'fitco-weigh' }]);
-  if (s.photo.on && isPhotoDay(s.photo, date) && mins >= hm(s.photo.time) && sent.photo !== date && !(s.skipIfDone && done.photo === date))
+  if (s.photo.on && isPhotoDay(s.photo, date) && inWindow(s.photo.time) && sent.photo !== date && !(s.skipIfDone && done.photo === date))
     due.push(['photo', { title: 'Progress photos today', body: 'Front, side and back. Bathroom mirror, fasted.', url: APP_URL + '#remind=photo', tag: 'fitco-photo' }]);
   if (!due.length) return;
   /* Both due at once: one notification for both (the phone reads ONE message per push). */
