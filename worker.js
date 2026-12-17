@@ -20,6 +20,11 @@
      POST /me          { token, app, sheet }   → { email, admin, flags }  (1.5.9: who is signed in + their feature flags)
      POST /admin/users { token }               → { users: [...] }        (admins only)
      POST /admin/flag  { token, email, key, on }  on = true | false | null (null = back to the default)
+                       key "aiMode" takes value: "gemini" | "muse" | "both" (1.6.1)
+     POST /log         { token?, kind: error | activity | report, app, version, msg, detail, note }  (1.6.1)
+     POST /admin/logs  { token, kind? }       → { logs: [...] } newest first, last 30 days (admins only)
+     POST /admin/invite { token, name, email } → { code }  personal invite, good for 30 days (admins only)
+     GET  /invite?c=CODE                     → { name }   so the welcome page can greet them by name
 
    Who someone is comes from their own Google sign-in: the app sends its Google access token, and this
    Worker asks Google Drive whose it is. Nobody can claim to be an admin; the token decides.
@@ -44,6 +49,7 @@ export default {
         const rec = await getRec(env, url.searchParams.get('endpoint') || '');
         return json(rec && rec.last ? rec.last : { title: 'The Fit Company', body: 'Time for your check-in.', url: APP_URL, tag: 'fitco' });
       }
+      if (url.pathname === '/invite' && req.method === 'GET') { const inv = await env.PUSH.get('inv:' + String(url.searchParams.get('c') || '').slice(0, 40), 'json'); return inv ? json({ name: inv.name || '' }) : json({ error: 'This invite has expired. Ask your coach for a new one.' }, 404); }
       if (req.method !== 'POST') return json({ error: 'not found' }, 404);
       if (origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: 'origin not allowed' }, 403);
       const b = await req.json().catch(() => ({}));
@@ -51,6 +57,9 @@ export default {
       if (url.pathname === '/me') return json(...(await me(env, b)));
       if (url.pathname === '/admin/users') return json(...(await adminUsers(env, b)));
       if (url.pathname === '/admin/flag') return json(...(await adminFlag(env, b)));
+      if (url.pathname === '/log') return json(...(await addLog(env, b)));
+      if (url.pathname === '/admin/logs') return json(...(await adminLogs(env, b)));
+      if (url.pathname === '/admin/invite') return json(...(await adminInvite(env, b)));
       if (url.pathname === '/subscribe') {
         if (!b.sub || !b.sub.endpoint || !b.sub.keys) return json({ error: 'missing subscription' }, 400);
         if (!/^https:\/\//.test(b.sub.endpoint)) return json({ error: 'bad endpoint' }, 400);
@@ -196,13 +205,15 @@ async function readPhoto(env, b) {
   const models = [...new Set([env.GEMINI_MODEL, ...MODELS].filter(Boolean))];
   /* 1.5.9: a busy model (503), a rate limit (429) or a Google hiccup (500) moves on to the next model, and
      the whole list gets one more go after a short pause. Only a successful read counts toward the daily limit. */
-  const tried = [];
+  const tried = [], t0 = Date.now(), PER_MODEL = 25000, BUDGET = 80000;
   for (let round = 0; round < 2; round++) {
-    if (round) await new Promise((r) => setTimeout(r, 1500));
+    if (round) { if (Date.now() - t0 > BUDGET - 10000) break; await new Promise((r) => setTimeout(r, 1500)); }
     for (const model of models) {
-      let r;
-      try { r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: JSON.stringify(body) }); }
-      catch (e) { tried.push(model + ' unreachable'); continue; }
+      if (Date.now() - t0 > BUDGET) break;
+      let r; const ac = new AbortController(), timer = setTimeout(() => ac.abort(), Math.min(PER_MODEL, BUDGET - (Date.now() - t0)));
+      try { r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body: JSON.stringify(body), signal: ac.signal }); }
+      catch (e) { clearTimeout(timer); tried.push(model + (ac.signal.aborted ? ' too slow' : ' unreachable')); continue; }
+      clearTimeout(timer);
       if (r.status === 404) { tried.push(model + ' not found'); continue; }                 // retired model name
       const j = await r.json().catch(() => ({}));
       if (r.status === 503 || r.status === 429 || r.status === 500) { tried.push(model + ' ' + r.status); continue; }   // busy: try the next one
@@ -261,7 +272,42 @@ async function adminFlag(env, b) {
   const email = String(b.email || '').toLowerCase(), key = String(b.key || '');
   if (!/^[^@\s]+@[^@\s]+$/.test(email) || !/^[a-zA-Z0-9_-]{1,40}$/.test(key)) return [{ error: 'bad request' }, 400];
   const fk = 'flags:' + email, f = (await env.PUSH.get(fk, 'json')) || {};
-  if (b.on === null || b.on === undefined) delete f[key]; else f[key] = !!b.on;
+  if (key === 'aiMode') { if (['gemini', 'muse', 'both'].includes(b.value)) f.aiMode = b.value; else delete f.aiMode; }
+  else if (b.on === null || b.on === undefined) delete f[key]; else f[key] = !!b.on;
   await env.PUSH.put(fk, JSON.stringify(f));
   return [{ ok: true, flags: f }, 200];
+}
+
+
+/* ---- Logs and invites (1.6.1) ----
+   log:<time>:<rand>  { t, kind, email, app, version, msg, detail, note, ua }   kept 30 days
+   inv:<code>         { name, email, by, t, accepted }                         kept 30 days
+   A log entry with a token is tagged with that person's email; without one it's "signed out". */
+const LOG_TTL = 30 * 86400, cut = (x, n) => String(x == null ? '' : x).slice(0, n);
+async function addLog(env, b) {
+  const kind = ['error', 'activity', 'report'].includes(b.kind) ? b.kind : null; if (!kind) return [{ error: 'bad kind' }, 400];
+  const day = new Date().toISOString().slice(0, 10), ck = 'logn:' + day, n = Number(await env.PUSH.get(ck)) || 0;
+  if (n >= 2000) return [{ ok: false, error: 'log full for today' }, 429];          // stops a broken phone flooding the log
+  await env.PUSH.put(ck, String(n + 1), { expirationTtl: 3 * 86400 });
+  const who = b.token ? await whoIs(env, b.token) : null;
+  const e = { t: Date.now(), kind, email: who ? who.email : 'signed out', app: cut(b.app, 20), version: cut(b.version, 20), msg: cut(b.msg, 300), detail: cut(b.detail, 2000), note: cut(b.note, 1000), ua: cut(b.ua, 160) };
+  if (kind === 'activity' && b.invite && who) { const ik = 'inv:' + cut(b.invite, 40), inv = await env.PUSH.get(ik, 'json'); if (inv && !inv.accepted) { inv.accepted = { email: who.email, t: e.t }; await env.PUSH.put(ik, JSON.stringify(inv), { expirationTtl: LOG_TTL }); } }
+  await env.PUSH.put(`log:${String(9e15 - e.t).padStart(16, '0')}:${Math.random().toString(36).slice(2, 8)}`, JSON.stringify(e), { expirationTtl: LOG_TTL });   // newest first in key order
+  return [{ ok: true }, 200];
+}
+async function adminLogs(env, b) {
+  if (!await needAdmin(env, b)) return [{ error: 'Admins only.' }, 403];
+  const page = await env.PUSH.list({ prefix: 'log:', limit: 300 }), logs = [];
+  for (const k of page.keys) { const e = await env.PUSH.get(k.name, 'json'); if (e && (!b.kind || e.kind === b.kind)) logs.push(e); }
+  const invites = [], ip = await env.PUSH.list({ prefix: 'inv:' });
+  for (const k of ip.keys) { const v = await env.PUSH.get(k.name, 'json'); if (v) invites.push({ code: k.name.slice(4), ...v }); }
+  invites.sort((a, c) => c.t - a.t);
+  return [{ logs, invites }, 200];
+}
+async function adminInvite(env, b) {
+  const who = await needAdmin(env, b); if (!who) return [{ error: 'Admins only.' }, 403];
+  const name = cut(b.name, 40).trim(); if (!name) return [{ error: 'Enter their first name.' }, 400];
+  const code = [...crypto.getRandomValues(new Uint8Array(9))].map((x) => 'abcdefghjkmnpqrstuvwxyz23456789'[x % 31]).join('');
+  await env.PUSH.put('inv:' + code, JSON.stringify({ name, email: cut(b.email, 80).toLowerCase(), by: who.email, t: Date.now() }), { expirationTtl: LOG_TTL });
+  return [{ code }, 200];
 }
