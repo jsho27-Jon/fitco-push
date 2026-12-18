@@ -53,7 +53,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.0.0',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'2.0.1',build:1});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -93,7 +93,7 @@ export default {
       if(path==='/unsubscribe')return json(...await pushAction(env,b,path,email,f));
       if(f.workerControls===false)return json(...invalid('Your coach paused photo reading and reminders.',403));
       if(path==='/read-photo'){
-        if(!can(env,email,f,'nutrition')||f.photoRead===false||f.aiMode==='muse')return json(...invalid('Photo reading is unavailable for this account.',403));
+        if(!can(env,email,f,'nutrition')||f.photoRead===false||['manual','muse'].includes(f.aiMode))return json(...invalid('Photo reading is unavailable for this account.',403));
         return json(...await readPhoto(env,b,who,f));
       }
       if(['/subscribe','/done','/test','/status'].includes(path))return json(...await pushAction(env,b,path,email,f));
@@ -150,13 +150,20 @@ async function pushAction(env,b,path,email,f){
   if(!await permit(env,'test',await hash(email),20))return tooMany();
   const msg={title:'Test reminder',body:'Phone notifications are working.',url:APP_URL,tag:'fitco-test'};
   const r=await deliver(env,k,rec,msg);
-  return r.ok ? ok() : invalid('Push service did not accept the reminder ('+r.status+').',502)
+  return r.ok ? ok() : invalid(r.status?'Push service did not accept the reminder ('+r.status+').':'Could not reach the push service. Check the Worker delivery log.',502)
 }
 async function deliver(env,key,rec,msg){
   await env.PUSH.put('next:'+key,JSON.stringify(msg),{expirationTtl:3900});
   let result;
   try{const r=await sendPush(env,rec.sub);result={at:Date.now(),status:r.status,ok:r.ok}}
-  catch{result={at:Date.now(),status:0,ok:false}}
+  catch(error){
+    // Keep diagnostics in Worker logs. Never store endpoints, auth headers, tokens or keys.
+    const diagnostic=String(error?.message||'No message')
+      .replace(/https?:\/\/\S+|(?:Bearer|vapid)\s+.*|[\w.-]{24,}|[\w.+-]+@[\w.-]+/gi,'[redacted]')
+      .replace(/[\r\n]/g,' ').slice(0,160);
+    console.error('Reminder delivery failed',String(error?.name||'Error').slice(0,32),diagnostic);
+    result={at:Date.now(),status:0,ok:false}
+  }
   if([404,410].includes(result.status))await env.PUSH.delete(key);
   await env.PUSH.put('attempt:'+key,JSON.stringify(result),{expirationTtl:LOG_TTL});
   return result;
@@ -219,9 +226,10 @@ function isPhotoDay(p, date) {
 
 /* ---- Web Push with VAPID (no payload, so no message encryption is needed) ---- */
 async function sendPush(env, sub) {
+  // Workers with our compatibility date reject redirect:error. Never forward credentials.
   const k = await vapidKeys(env), aud = new URL(sub.endpoint).origin;
   const jwt = await signJwt(k, { aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: CONTACT });
-  return fetch(sub.endpoint, {redirect:"error", method: 'POST', headers: { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal', 'Content-Length': '0' } });
+  return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers: { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal' } });
 }
 async function vapidKeys(env) {
   const have = await env.PUSH.get('vapid', 'json'); if (have) return have;
@@ -287,7 +295,7 @@ const modelState = new Map();
 function modelResult(model,status,started){
   const old=modelState.get(model), ms=Date.now()-started;
   const bad=status!==200?(old?.bad||0)+1:0;
-  const delay=status===404?3600000:bad>=2?120000:0;
+  const delay=status===404?3600000:bad?Math.min(300000,30000*2**Math.min(bad-1,4)):0;
   modelState.set(model,{ms,bad,status,until:Date.now()+delay});
 }
 function goodResult(kind,o){
@@ -317,21 +325,16 @@ async function readPhoto(env,b,who,f){
     const score=k=>{const r=modelState.get(k);return r?.bad?60000+r.bad:(r?.ms??12000)};
     models=all.filter(k=>(modelState.get(k)?.until||0)<=t0).sort((a,b)=>score(a)-score(b));
   }
-  const retired=new Set();
-  for(let round=0;round<2 && models.some(k=>!retired.has(k));round++){
-    if(round){
-      if(Date.now()-t0>budget-10000)break;
-      await new Promise(resolve=>setTimeout(resolve,1500));
-    }
-    for(const model of models){
-      if(retired.has(model))continue;
+  // One user action, one model attempt. Only skip a missing model (404).
+  // Back off transient failures across requests in this isolate, never repeat a paid read.
+  for(const model of models){
       const started=Date.now(), left=t0+budget-started;
       if(left<=0)break;
       const ac=new AbortController(), timer=setTimeout(()=>ac.abort(),Math.min(25000,left));
       let r,j,status;
       try{
         r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent',
-          {method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body,signal:ac.signal,redirect:'error'});
+          {method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body,signal:ac.signal,redirect:'manual'});
         status=r.status;
         if(r.ok)j=await r.json();
         else if(r.body)await r.body.cancel();
@@ -350,11 +353,11 @@ async function readPhoto(env,b,who,f){
         return [{...out,model,tried,...(routed?{timing}:{})},200];
       }
       tried.push(model+' '+(status===404?'not found':status));
-      if(status===404)retired.add(model);
+      if(status===404)continue;
       if(typeof status==='number' && ![404,429,500,502,503,504].includes(status))return [{error:'Photo reader returned '+status+'. Check the photo or try manual entry.',tried},502];
-    }
+      break;
   }
-  return [{error:"Google's photo reader is busy right now. Try again in a few minutes.",busy:true,tried,...(routed?{timing}:{})},503];
+  return [{error:"Photo reading is temporarily unavailable. Retry later or enter the values manually.",busy:true,tried,...(routed?{timing}:{})},503];
 }
 async function whoIs(env, token, privileged=false) {
   if (!token || typeof token !== 'string' || token.length > 4096) return null;
@@ -384,7 +387,7 @@ async function adminFlag(env, b) {
   if (!/^[^@\s]+@[^@\s]+$/.test(email) || !/^[a-zA-Z0-9_-]{1,40}$/.test(key)) return [{ error: 'bad request' }, 400];
   const fk = 'flags:' + email, f = (await env.PUSH.get(fk, 'json')) || {};
   if(key==='resetEnhancements'){for(const k of Object.keys(f))if(!BASE_FLAGS.includes(k))delete f[k]}
-  else if (key === 'aiMode') { if (['gemini', 'muse', 'both'].includes(b.value)) f.aiMode = b.value; else delete f.aiMode; }
+  else if (key === 'aiMode') { if (['gemini', 'manual', 'muse', 'both'].includes(b.value)) f.aiMode = b.value; else delete f.aiMode; }
   else if (b.on === null || b.on === undefined) delete f[key]; else f[key] = !!b.on;
   await env.PUSH.put(fk, JSON.stringify(f));
   return [{ ok: true, flags: f }, 200];
