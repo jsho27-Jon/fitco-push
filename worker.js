@@ -19,7 +19,74 @@ const invalid = (error, status=400) => [{error},status];
 const tooMany = () => invalid('Request limit reached. Please try again later.',429);
 const miss = () => invalid('Not found.',404);
 const ok = () => [{ok:true},200];
-const getFlags = async (env,email) => (await env.PUSH.get('flags:'+email,'json')) || {};
+// Existing PUSH storage. Serialize operations in one isolate. KV replication is
+// asynchronous, so cross-region simultaneous writes are still best effort.
+const localLocks=new Map();
+async function serial(key,task){
+  const previous=localLocks.get(key)||Promise.resolve();
+  const tail=previous.catch(()=>{}).then(task);
+  localLocks.set(key,tail);
+  try{return await tail}finally{if(localLocks.get(key)===tail)localLocks.delete(key)}
+}
+async function readAccess(env,email){
+  const flags=await env.PUSH.get('flags:'+email,'json')||{};
+  const rev=flags._revision;
+  delete flags._revision;
+  return {flags,revision:Number.isSafeInteger(rev)?rev:Object.keys(flags).length?1:0};
+}
+const getFlags=async(env,email)=>(await readAccess(env,email)).flags;
+function changeAccess(env,email,change){
+  return serial('flags:'+email,async()=>{
+    const current=await readAccess(env,email);
+    const next=revise(current,change);
+    if(next.conflict)return next;
+    await env.PUSH.put('flags:'+email,JSON.stringify({...next.flags,_revision:next.revision}));
+    return next;
+  });
+}
+function scanLimits(env){
+  // An omitted variable retains the installed shared ceiling. No paid fallback.
+  return new Map(Object.entries({'10/100':[10,100],'30/300':[30,300],'shared':[300,300]})).get(env.SCAN_POLICY??'shared')||[];
+}
+async function reserveAttempt(env,uid,admin){
+  const [limit,shared]=scanLimits(env);
+  const personal=env.SCAN_POLICY==null&&!admin?100:limit;
+  return serial('scan',async()=>{
+    if(!personal||!shared)return {blocked:'config'};
+    const day=dayKey(),prefix='scan:'+day+':';
+    const [old,historic,total,person]=await Promise.all([
+      env.PUSH.get('ai:'+day), countKeys(env,'successful:'+day+':',shared),
+      countKeys(env,prefix,shared),countKeys(env,prefix+uid+':',personal)
+    ]);
+    const state={day,total:total+historic+(Number(old)||0),people:{[uid]:person}};
+    const result=attempt(state,uid,day,personal,shared);
+    if(result.blocked)return result;
+    await env.PUSH.put(prefix+uid+':'+uuid(),'1',{expirationTtl:DAY_TTL});
+    return {remaining:result.remaining};
+  });
+}
+function reminderRecord(env,key,req){
+  const id='delivery:'+key+':'+req.day;
+  return serial(id,async()=>{
+    const prev=await env.PUSH.get(id,'json')||{};
+    if(req.status==null){
+      for(const k of req.kinds){
+        const x=prev[k];if(!x)continue;
+        const receipt=await env.PUSH.get(id+':result:'+x.claim,'json');
+        if(receipt?.[k]?.claim===x.claim)prev[k]=receipt[k];
+      }
+    }
+    const result=reminderStep(prev,req);
+    if(req.status==null){
+      if(result.accepted.length)await env.PUSH.put(id,JSON.stringify(result.state),{expirationTtl:DAY_TTL});
+    }else{
+      // Separate receipt avoids writing the claim key twice in a second.
+      await env.PUSH.put(id+':result:'+req.claim,JSON.stringify(result.state),{expirationTtl:DAY_TTL});
+    }
+    return result;
+  });
+}
+
 const can = (env,email,flags,k) => flags[k] === true || (flags[k] == null && admins(env).includes(email));
 const enhanced = (flags,k) => flags.pauseEnhancements !== true && flags[k] !== false;
 function pushEndpoint(endpoint) {
@@ -53,7 +120,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.0.1',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'2.1.0',build:1});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -82,8 +149,11 @@ export default {
       if(isAdminPath && !admin)return json(...invalid('Admins only.',403));
       const f=await getFlags(env,email);
       if(path==='/me')return json(...await me(env,b,who,f,admin));
+      if(path==='/admin/access')return json(...await adminAccess(env,b));
       if(path==='/admin/users')return json(...await adminUsers(env));
-      if(path==='/admin/flag')return json(...await adminFlag(env,b));
+      if(['/admin/flag','/admin/invite'].includes(path)&&f.accessEdits===false)return json(...invalid('Permission editing is paused for this admin.',403));
+      if(path==='/admin/flag')return json(...await adminFlag(env,{...b,editor:email}));
+      if(path==='/admin/invites'&&enhanced(f,'invitePages'))return json(await invitationPage(env,b.cursor));
       if(path==='/admin/logs')return json(...await adminLogs(env,b,f));
       if(path==='/admin/log/resolve' && enhanced(f,'logTools'))return json(...await resolveLog(env,b));
       if(path==='/admin/invite')return json(...await adminInvite(env,b,who,f));
@@ -93,7 +163,7 @@ export default {
       if(path==='/unsubscribe')return json(...await pushAction(env,b,path,email,f));
       if(f.workerControls===false)return json(...invalid('Your coach paused photo reading and reminders.',403));
       if(path==='/read-photo'){
-        if(!can(env,email,f,'nutrition')||f.photoRead===false||['manual','muse'].includes(f.aiMode))return json(...invalid('Photo reading is unavailable for this account.',403));
+        if(!can(env,email,f,'nutrition')||f.photoRead===false||f.scanBudget===false||['manual','muse'].includes(f.aiMode))return json(...invalid('Photo reading is unavailable for this account.',403));
         return json(...await readPhoto(env,b,who,f));
       }
       if(['/subscribe','/done','/test','/status'].includes(path))return json(...await pushAction(env,b,path,email,f));
@@ -190,8 +260,16 @@ async function checkOne(env,key){
   if(allowed('photos')&&s.photo.on&&isPhotoDay(s.photo,date)&&eligible('photo',s.photo.time,p))
     due.push(['photo',{title:'Progress photos today',body:'Front, side and back. Bathroom mirror, fasted.',url:APP_URL+'#remind=photo',tag:'fitco-photo'}]);
   if(!due.length)return;
+  const recovery=enhanced(f,'reminderRecovery');
+  const claim=uuid();
+  if(recovery){
+    const {accepted}=await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0])});
+    for(let i=due.length-1;i>=0;i--)if(!accepted.includes(due[i][0]))due.splice(i,1);
+    if(!due.length)return;
+  }
   const msg=due.length===1?due[0][1]:{title:'Weigh-in and progress photos',body:'Weigh in fasted, then front, side and back photos.',url:APP_URL+'#remind=weigh',tag:'fitco-both'};
   const r=await deliver(env,key,rec,msg);
+  if(recovery)await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0]),status:r.status});
   // Retry only inside the original one-hour window at the next 15-minute tick.
   if(r.ok){
     for(const [k] of due)sent[k]=date;
@@ -254,7 +332,7 @@ async function getRec(env, endpoint) { return endpoint ? env.PUSH.get('sub:' + a
    Secret GEMINI_API_KEY (Cloudflare → this Worker → Settings → Variables and Secrets → Add → Secret).
    Optional plain variable GEMINI_MODEL to pick a model; Google retires model names often, so we fall back. */
 const MODELS = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.6-flash'];
-const DAILY_LIMIT = 300;   // photo reads per day for everyone together (cost guard); raise if clients need more
+
 const NUM = { type: 'NUMBER', nullable: true };
 const SCHEMAS = {
   label: { type: 'OBJECT', properties: { readable: { type: 'BOOLEAN' }, name: { type: 'STRING' }, brand: { type: 'STRING' }, servingLabel: { type: 'STRING' }, servingMl:NUM, servingGrams: NUM,
@@ -310,10 +388,7 @@ async function readPhoto(env,b,who,f){
   const m=typeof b.image==='string' && /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(b.image);
   if(!kind||!m||m[2].length%4===1)return invalid('Send a JPEG, PNG or WebP image and a valid photo type.');
   if(m[2].length>4000000)return invalid('That photo is too large.',413);
-  const day=dayKey(), prefix='successful:'+day+':', uid=await hash(who.email);
-  const used=(Number(await env.PUSH.get('ai:'+day))||0)+await countKeys(env,prefix,DAILY_LIMIT);
-  if(used>=DAILY_LIMIT)return invalid('Daily photo-reading limit reached. Try again tomorrow.',429);
-  if(!await permit(env,'photos',uid,admins(env).includes(who.email)?350:100))return tooMany();
+  const uid=await hash(who.email);
   const hint=cut(b.hint,120), body=JSON.stringify({
     contents:[{role:'user',parts:[{text:PROMPTS[kind]+(hint?'\nFood description: '+hint:'')},{inline_data:{mime_type:m[1],data:m[2]}}]}],
     generationConfig:{responseMimeType:'application/json',responseSchema:SCHEMAS[kind]}
@@ -330,6 +405,10 @@ async function readPhoto(env,b,who,f){
   for(const model of models){
       const started=Date.now(), left=t0+budget-started;
       if(left<=0)break;
+      const ticket=await reserveAttempt(env,uid,admins(env).includes(who.email));
+      if(ticket.blocked)return invalid(['personal','shared'].includes(ticket.blocked)?
+        'Daily '+ticket.blocked+' scan limit reached. Use manual entry or try after midnight UTC.':
+        'Scan budget unavailable. Use manual entry.',ticket.blocked==='config'?503:429);
       const ac=new AbortController(), timer=setTimeout(()=>ac.abort(),Math.min(25000,left));
       let r,j,status;
       try{
@@ -349,8 +428,7 @@ async function readPhoto(env,b,who,f){
       if(routed)modelResult(model,status,started);
       timing.push({model,status,ms:Date.now()-started});
       if(status===200){
-        await env.PUSH.put(prefix+uuid(),'1',{expirationTtl:DAY_TTL});
-        return [{...out,model,tried,...(routed?{timing}:{})},200];
+        return [{...out,model,remaining:ticket.remaining,tried,...(routed?{timing}:{})},200];
       }
       tried.push(model+' '+(status===404?'not found':status));
       if(status===404)continue;
@@ -375,22 +453,73 @@ async function adminUsers(env) {
   const users = []; let cursor;
   do {
     const page = await env.PUSH.list({ prefix: 'user:', cursor });
-    for (const k of page.keys) { const u = await env.PUSH.get(k.name, 'json'); if (u) users.push({ ...u, flags: (await env.PUSH.get('flags:' + u.email, 'json')) || {}, admin: admins(env).includes(u.email) }); }
+    for (const k of page.keys) { const u = await env.PUSH.get(k.name, 'json'); if (u) users.push({ ...u, ...await readAccess(env,u.email), admin: admins(env).includes(u.email) }); }
     cursor = page.list_complete ? null : page.cursor;
   } while (cursor);
   users.sort((a, b2) => (b2.last || 0) - (a.last || 0));
   return [{ users }, 200];
 }
-async function adminFlag(env, b) {
-
-  const email = String(b.email || '').toLowerCase(), key = String(b.key || '');
-  if (!/^[^@\s]+@[^@\s]+$/.test(email) || !/^[a-zA-Z0-9_-]{1,40}$/.test(key)) return [{ error: 'bad request' }, 400];
-  const fk = 'flags:' + email, f = (await env.PUSH.get(fk, 'json')) || {};
-  if(key==='resetEnhancements'){for(const k of Object.keys(f))if(!BASE_FLAGS.includes(k))delete f[k]}
-  else if (key === 'aiMode') { if (['gemini', 'manual', 'muse', 'both'].includes(b.value)) f.aiMode = b.value; else delete f.aiMode; }
-  else if (b.on === null || b.on === undefined) delete f[key]; else f[key] = !!b.on;
-  await env.PUSH.put(fk, JSON.stringify(f));
-  return [{ ok: true, flags: f }, 200];
+// All write decisions use the latest record inside the storage adapter.
+// An outdated client cannot send a blind permissions update.
+function revise(record,change){
+  if(change.revision!==record.revision)return {conflict:true};
+  const flags={...record.flags};
+  if(change.grants){
+    for(const k of MODULES)if(typeof change.grants[k]==='boolean')flags[k]=change.grants[k];
+  }else{
+    const {key,on,value}=change;
+    if(key==='resetEnhancements'){
+      for(const k of Object.keys(flags))if(!BASE_FLAGS.includes(k))delete flags[k];
+    }else if(key==='aiMode'){
+      if(['gemini','manual','muse','both'].includes(value))flags.aiMode=value;else delete flags.aiMode;
+    }else if(on==null)delete flags[key];else flags[key]=!!on;
+  }
+  return {revision:record.revision+1,flags};
+}
+const conflict=()=>invalid('Access changed or this app needs updating. Reopen People & features and review the latest settings.',409);
+async function adminAccess(env,b){
+  const email=cut(b.email,254).trim().toLowerCase();
+  if(!validEmail(email))return invalid('Check the email.');
+  const {flags,revision}=await readAccess(env,email);
+  return [{revision,grants:Object.fromEntries(MODULES.map(k=>[k,can(env,email,flags,k)]))},200];
+}
+async function adminFlag(env,b){
+  const email=String(b.email||'').trim().toLowerCase(),key=String(b.key||'');
+  if(!validEmail(email)||!/^[a-zA-Z][\w-]{0,39}$/.test(key)||['constructor','prototype'].includes(key))return invalid('Check the account or setting.');
+  if(key==='accessEdits'&&b.on===false&&admins(env).includes(email)){
+    // Avoid a lockout when an admin changes their own access.
+    if(email===b.editor)return invalid('Use the other administrator to pause editing.');
+  }
+  const result=await changeAccess(env,email,{revision:b.revision,key,on:b.on,value:b.value});
+  if(result.conflict)return conflict();
+  return [{ok:true,...result},200];
+}
+// Reserve each outbound call, including model fallbacks. Never refund an uncertain result.
+function attempt(state,uid,day,personal,shared){
+  if(!Number.isSafeInteger(shared)||shared<1||shared>300||!Number.isSafeInteger(personal)||personal<1||personal>shared)return {blocked:'config'};
+  if(state?.day>day)return {blocked:'clock'};
+  if(state?.day!==day)state={day,total:0,people:{}};
+  const n=state.people[uid]||0;
+  if(state.total>=shared||n>=personal)return {blocked:state.total>=shared?'shared':'personal'};
+  const next={day,total:state.total+1,people:{...state.people,[uid]:n+1}};
+  return {next,remaining:Math.min(shared-next.total,personal-n-1)};
+}
+// Only the claimed kinds may be sent. A lost send response is ambiguous.
+function reminderStep(prev,req){
+  const {now,claim,day,kinds,status}=req;
+  const state={...prev},accepted=[];
+  for(const k of kinds){
+    const row=state[k]?.day===day?state[k]:{day,count:0};
+    if(state[k]?.day>day)continue;
+    if(status==null){
+      if(row.terminal||row.count>=3||now<row.after)continue;
+      state[k]={day,claim,count:row.count+1,after:now+15*60000};accepted.push(k);
+    }else if(row.claim===claim&&!row.terminal){
+      const retry=[0,408,429,500,502,503,504].includes(status);
+      state[k]={...row,terminal:!retry,after:now+(row.count>=2?25:10)*60000};
+    }
+  }
+  return {state,accepted};
 }
 async function me(env,b,who,flags,admin){
   const email=who.email, code=b.invite, key='user:'+email;
@@ -407,7 +536,8 @@ async function me(env,b,who,flags,admin){
   if(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]+/.test(b.sheet))user.sheet=cut(b.sheet,220);
   if(old.invite!==user.invite||old.sheet!==user.sheet||!old.apps?.[b.app]||user.last-old.last>60000)await env.PUSH.put(key,JSON.stringify(user));
   const inv=user.invite?await env.PUSH.get('inv:'+user.invite,'json'):null;
-  return [{...who,admin,flags,profile:inv?.email===email&&flags.clientProfiles!==false?inv.profile:null},200]
+  const access=await readAccess(env,email);
+  return [{...who,admin,...access,linked:!!user.sheet,profile:inv?.email===email&&flags.clientProfiles!==false?inv.profile:null},200]
 }
 async function adminInvite(env,b,who,f){
   const name=cut(b.name,40).trim(),email=cut(b.email,254).trim().toLowerCase();
@@ -417,11 +547,10 @@ async function adminInvite(env,b,who,f){
   if(f.clientProfiles!==false)for(const k of ['kcal','protein','fat','program','phase','training_days','maintenance_days']){
     if(b.profile?.[k])profile[k]=cut(b.profile[k],120);
   }
-  const flags=await getFlags(env,email);
-  for(const k of MODULES)if(typeof b.flags?.[k]==='boolean')flags[k]=b.flags[k];
-  await env.PUSH.put('flags:'+email,JSON.stringify(flags));
+  const access=await changeAccess(env,email,{revision:b.revision,grants:b.flags||{}});
+  if(access.conflict)return conflict();
   await env.PUSH.put('inv:'+code,JSON.stringify({name,email,t,by:who.email,profile,steps:{},testReady:!!b.testReady}),{expirationTtl:LOG_TTL});
-  return [{code},200];
+  return [{code,revision:access.revision},200];
 }
 async function markStep(env,who,code,step,f){
   if(!validCode(code)||!['verified','tracker','fitness','shared','sync','installed','setup'].includes(step))return invalid('Invalid step.');
@@ -453,16 +582,17 @@ async function adminLogs(env,b,f){
     if(!x||b.kind&&b.kind!==x.kind||!JSON.stringify(x).toLowerCase().includes(q))return null;
     return {...x,id:k.name,resolved:!!await env.PUSH.get('resolved:'+k.name)}
   }))).filter(Boolean);
-  const invites=[];
-  if(!b.cursor){
-    const p=await env.PUSH.list({prefix:'inv:',limit:25});
-    for(const k of p.keys){
-      const code=k.name.slice(4),inv=await env.PUSH.get(k.name,'json');if(!inv)continue;
-      const steps=(await env.PUSH.list({prefix:'step:'+code+':'})).keys.map(k=>k.name.split(':').pop());
-      invites.push({...inv,code,steps})
-    }
-  }
+  const invites=b.cursor||b.separate&&enhanced(f,'invitePages')?[]:(await invitationPage(env,null,25)).invites;
   return [{logs,invites,cursor:page.list_complete?null:page.cursor},200]
+}
+async function invitationPage(env,cursor,limit=10){
+  const p=await env.PUSH.list({prefix:'inv:',limit,cursor:cursor||undefined});
+  const invites=await Promise.all(p.keys.map(async k=>{
+    const code=k.name.slice(4),inv=await env.PUSH.get(k.name,'json');if(!inv)return null;
+    const steps=(await env.PUSH.list({prefix:'step:'+code+':'})).keys.map(k=>k.name.split(':').pop());
+    return {...inv,code,steps};
+  }));
+  return {invites:invites.filter(Boolean),cursor:p.list_complete?null:p.cursor};
 }
 async function resolveLog(env,b){
   if(!/^log:[0-9]+:[\w-]+$/.test(b.id))return miss();
