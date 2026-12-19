@@ -110,7 +110,7 @@ async function readBody(req,max) {
   try {const b=JSON.parse(text+decoder.decode());return b && typeof b==='object' && !Array.isArray(b) ? b : null} catch{return null}
 }
 export default {
-  async fetch(req,env) {
+  async fetch(req,env,ctx) {
     const url=new URL(req.url), path=url.pathname, origin=req.headers.get('Origin')||'';
     const cors={'Access-Control-Allow-Origin':ALLOWED_ORIGINS.includes(origin)?origin:ALLOWED_ORIGINS[0],'Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Headers':'Content-Type','Vary':'Origin'};
     const json=(o,s=200)=>new Response(JSON.stringify(o),{status:s,headers:{...cors,'Content-Type':'application/json','Cache-Control':'no-store'}});
@@ -120,7 +120,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.3.0',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'2.3.1',build:1});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -142,7 +142,7 @@ export default {
       const who=b.token ? await whoIs(env,b.token,isAdminPath) : null;
       if(path==='/log' && !who && !b.token){
         const ipHash=await hash(dayKey()+':'+(req.headers.get('CF-Connecting-IP')||'unknown'));
-        return json(...await addLog(env,b,null,'anon-'+ipHash));
+        return json(...await addLog(env,b,null,'anon-'+ipHash,ctx));
       }
       if(!who)return json(...invalid('Sign in again.',401));
       const email=who.email, admin=admins(env).includes(email);
@@ -154,12 +154,24 @@ export default {
       if(['/admin/flag','/admin/invite'].includes(path)&&f.accessEdits===false)return json(...invalid('Permission editing is paused for this admin.',403));
       if(path==='/admin/flag')return json(...await adminFlag(env,{...b,editor:email}));
       if(path==='/admin/invites'&&enhanced(f,'invitePages'))return json(await invitationPage(env,b.cursor));
+      if(path.startsWith('/admin/support')){
+        if(!enhanced(f,'supportInbox'))return json(...invalid('Support inbox is paused.',403));
+        if(path==='/admin/support')return json(...await supportPage(env,b,email,f));
+        if(path==='/admin/support/status')return json(...await reportStatus(env,b.id,b.status));
+        if(path==='/admin/support/alerts'){
+          if(!enhanced(f,'supportAlerts'))return json(...invalid('Support alerts are paused.',403));
+          if(typeof b.alerts!=='boolean')return json(...invalid('Choose whether to receive alerts.'));
+          await env.PUSH.put('support-pref:'+email,JSON.stringify(b.alerts));
+          return json(...ok());
+        }
+        return json(...miss());
+      }
       if(path==='/admin/logs')return json(...await adminLogs(env,b,f));
       if(path==='/admin/log/resolve' && enhanced(f,'logTools'))return json(...await resolveLog(env,b));
       if(path==='/admin/invite')return json(...await adminInvite(env,b,who,f));
       if(path==='/admin/invite/update' && enhanced(f,'inviteTracking'))return json(...await updateInvite(env,b));
       if(path==='/invite/step')return json(...await markStep(env,who,b.invite,b.step,f));
-      if(path==='/log')return json(...await addLog(env,b,who,await hash(email),f));
+      if(path==='/log')return json(...await addLog(env,b,who,await hash(email),ctx));
       if(path==='/unsubscribe')return json(...await pushAction(env,b,path,email,f));
       if(f.workerControls===false)return json(...invalid('Your coach paused photo reading and reminders.',403));
       if(path==='/read-photo'){
@@ -260,7 +272,7 @@ async function deliver(env,key,rec,msg){
     result={at:Date.now(),status:0,ok:false}
   }
   if([404,410].includes(result.status))await env.PUSH.delete(key);
-  await env.PUSH.put('attempt:'+key,JSON.stringify(result),{expirationTtl:LOG_TTL});
+  await env.PUSH.put((msg.tag==='fitco-support'?'support-attempt:':'attempt:')+key,JSON.stringify(result),{expirationTtl:LOG_TTL});
   return result;
 }
 function isQuiet(s,mins){
@@ -606,14 +618,23 @@ async function updateInvite(env,b){
   await env.PUSH.put('step:'+b.code+':testReady',String(Date.now()),{expirationTtl:LOG_TTL});return ok()
 }
 const scrub=(s,n)=>cut(s,n).replace(/https?:\/\/[^\s]+|(?:Bearer\s+|ya29\.)[^\s]+|data:image[^\s]+/gi,'[removed]');
-async function addLog(env,b,who,id,f={}){
+async function addLog(env,b,who,id,ctx){
   if(!['activity','report','error'].includes(b.kind))return invalid('Invalid log.');
   if(!who&&b.kind==='activity')return ok();
   if(!await permit(env,'logs',id,who?300:20))return tooMany();
-  const prefix='log:'+dayKey()+':';
+  if(b.kind==='report'&&!cut(b.note,1000).trim()&&!cut(b.msg,250).trim())return invalid('Add a description.');
   if(await countKeys(env,'usage:logs:'+dayKey()+':',2001)>2000)return tooMany();
   const t=Date.now(),entry={t,kind:b.kind,email:who?.email||'signed out',app:cut(b.app,20),version:cut(b.version,16),msg:scrub(b.msg,250),detail:scrub(b.detail,1000),note:scrub(b.note,1000),ua:cut(b.ua,120),duration:Math.min(+b.duration||0,300000)};
-  await env.PUSH.put('log:'+(9e15-t)+':'+uuid(),JSON.stringify(entry),{expirationTtl:LOG_TTL});return ok()
+  const key='log:'+(9e15-t)+':'+uuid();
+  if(b.kind!=='report'){
+    await env.PUSH.put(key,JSON.stringify(entry),{expirationTtl:LOG_TTL});
+    return ok();
+  }
+  await saveReport(env,key,entry,'open');
+  // A failed push cannot turn a saved issue into a failed submission.
+  const task=alertAdmins(env,id,!!who).catch(e=>console.error('Support notification failed',cut(e?.name,50)));
+  if(ctx?.waitUntil)ctx.waitUntil(task);else await task;
+  return ok()
 }
 async function adminLogs(env,b,f){
   const advanced=f.logTools!==false;
@@ -622,7 +643,7 @@ async function adminLogs(env,b,f){
   const logs=(await Promise.all(page.keys.map(async k=>{
     const x=await env.PUSH.get(k.name,'json');
     if(!x||b.kind&&b.kind!==x.kind||!JSON.stringify(x).toLowerCase().includes(q))return null;
-    return {...x,id:k.name,resolved:!!await env.PUSH.get('resolved:'+k.name)}
+    return {...x,id:k.name,resolved:x.status?x.status==='resolved':!!await env.PUSH.get('resolved:'+k.name)}
   }))).filter(Boolean);
   const invites=b.cursor||b.separate&&enhanced(f,'invitePages')?[]:(await invitationPage(env,null,25)).invites;
   return [{logs,invites,cursor:page.list_complete?null:page.cursor},200]
@@ -638,5 +659,84 @@ async function invitationPage(env,cursor,limit=10){
 }
 async function resolveLog(env,b){
   if(!/^log:[0-9]+:[\w-]+$/.test(b.id))return miss();
+  const entry=await env.PUSH.get(b.id,'json');
+  if(!entry)return miss();
+  if(entry.kind==='report'&&entry.status)return reportStatus(env,b.id,'resolved');
   await env.PUSH.put('resolved:'+b.id,'1',{expirationTtl:LOG_TTL});return ok()
+}
+
+
+// One copy of each report. Listing sees only status metadata. Retention always
+// starts at submission, even if the coach updates the issue several times.
+async function saveReport(env,key,entry,status){
+  await env.PUSH.put(key,JSON.stringify({...entry,status}),{
+    metadata:{status},expiration:Math.floor(entry.t/1000)+LOG_TTL
+  });
+}
+async function reportStatus(env,id,status){
+  if(!['open','progress','resolved'].includes(status))return invalid('Unknown report status.');
+  if(typeof id!=='string'||!/^log:[0-9]+:[a-f0-9]{32}$/.test(id))return miss();
+  return serial(id,async()=>{
+    const entry=await env.PUSH.get(id,'json');
+    if(entry?.kind!=='report'||!entry.status)return miss();
+    if(entry.status!==status)await saveReport(env,id,entry,status);
+    return ok();
+  });
+}
+async function supportAllowed(env,email,flags){
+  if(!enhanced(flags,'supportInbox')||!enhanced(flags,'supportAlerts'))return false;
+  return (await env.PUSH.get('support-pref:'+email,'json'))??(email===ADMINS[0]);
+}
+async function* listed(env,prefix){
+  let cursor;
+  do{
+    const page=await env.PUSH.list({prefix,cursor,limit:1000});
+    yield* page.keys;
+    cursor=page.list_complete?null:page.cursor;
+  }while(cursor);
+}
+async function* supportDevices(env,accounts){
+  for await(const {name} of listed(env,'sub:')){
+    const rec=await env.PUSH.get(name,'json');
+    if(rec&&accounts.has(rec.email)&&pushEndpoint(rec.sub?.endpoint))yield {name,rec};
+  }
+}
+async function supportPage(env,b,email,flags){
+  const ids=[];
+  let unresolved=0,more=false;
+  for await(const {name,metadata} of listed(env,'log:')){
+    if(!metadata?.status)continue;
+    if(metadata.status!=='resolved')unresolved++;
+    if(!b.countOnly&&(!b.cursor||name>b.cursor)){
+      if(ids.length<20)ids.push(name);else more=true;
+    }
+  }
+  if(b.countOnly)return [{unresolved},200];
+  const reports=(await Promise.all(ids.map(async id=>{
+    const item=await env.PUSH.get(id,'json');
+    return item?.kind==='report'?{...item,id}:null;
+  }))).filter(Boolean);
+  let subscribed=false;
+  for await(const device of supportDevices(env,new Set([email]))){subscribed=true;break}
+  return [{reports,unresolved,alerts:await supportAllowed(env,email,flags),subscribed,cursor:more?ids.at(-1):null},200];
+}
+async function alertAdmins(env,id,signedIn){
+  // Limit interruptions independently of saving reports. No reporter identifiers
+  // or free text are sent to a phone, including for signed-out submissions.
+  if(!await permit(env,'report-push',id,signedIn?5:2))return;
+  if(!signedIn&&!await permit(env,'report-anonymous','all',4))return;
+  if(!await permit(env,'report-total','all',30))return;
+  const recipients=new Set();
+  for(const email of admins(env)){
+    const flags=await getFlags(env,email);
+    if(flags.workerControls!==false&&await supportAllowed(env,email,flags))recipients.add(email);
+  }
+  if(!recipients.size)return;
+  const msg={title:'New support report',body:'Open the support inbox to review.',url:'./?support=1',tag:'fitco-support'};
+  for await(const {name,rec} of supportDevices(env,recipients)){
+    try{
+      const result=await deliver(env,name,rec,msg);
+      if(!result.ok)console.error('Support alert rejected',result.status);
+    }catch(e){console.error('Support delivery failed',cut(e?.name,50))}
+  }
 }
