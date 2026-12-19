@@ -120,7 +120,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.3.1',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'2.3.3',build:1});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -587,8 +587,10 @@ async function me(env,b,who,flags,admin){
     await markStep(env,who,code,'verified',flags);
   }
   if(['tracker','fitness'].includes(b.app))user.apps[b.app]=user.last;
+  // 2.3.3: remember which app version each person last opened, for the admin person summary.
+  if(['tracker','fitness'].includes(b.app)&&/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(b.version||''))user.versions={...old.versions,[b.app]:b.version};
   if(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]+/.test(b.sheet))user.sheet=cut(b.sheet,220);
-  if(old.invite!==user.invite||old.sheet!==user.sheet||!old.apps?.[b.app]||user.last-old.last>60000)await env.PUSH.put(key,JSON.stringify(user));
+  if(old.invite!==user.invite||old.sheet!==user.sheet||!old.apps?.[b.app]||old.versions?.[b.app]!==user.versions?.[b.app]||user.last-old.last>60000)await env.PUSH.put(key,JSON.stringify(user));
   const inv=user.invite?await env.PUSH.get('inv:'+user.invite,'json'):null;
   const access=await readAccess(env,email);
   return [{...who,admin,...access,linked:!!user.sheet,profile:inv?.email===email&&flags.clientProfiles!==false?inv.profile:null},200]
