@@ -120,7 +120,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.1.0',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'2.3.0',build:1});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -189,7 +189,12 @@ export default {
 async function pushAction(env,b,path,email,f){
   const endpoint=path==='/subscribe'?b.sub?.endpoint:b.endpoint;
   if(!pushEndpoint(endpoint))return invalid('Unsupported notification endpoint.');
-  const k='sub:'+await hash(endpoint), rec=await env.PUSH.get(k,'json');
+  const k='sub:'+await hash(endpoint);
+  if(path==='/subscribe'||path==='/unsubscribe'||path==='/done')return serial(k,()=>pushRecord(env,b,path,email,f,endpoint,k));
+  return pushRecord(env,b,path,email,f,endpoint,k);
+}
+async function pushRecord(env,b,path,email,f,endpoint,k){
+  const rec=await env.PUSH.get(k,'json');
   if(rec?.email && rec.email!==email)return invalid('Subscription belongs to a different account.',403);
   if(path==='/unsubscribe'){
     await Promise.all(['','next:','attempt:','sent:','done:weigh:','done:photo:'].map(p=>env.PUSH.delete(p+k)));
@@ -200,20 +205,40 @@ async function pushAction(env,b,path,email,f){
     return [{subscribed:!!rec,sent:await env.PUSH.get('sent:'+k,'json')||rec?.sent||{},lastAttempt:await env.PUSH.get('attempt:'+k,'json')},200]
   }
   const weigh=can(env,email,f,'weight'), photo=can(env,email,f,'photos');
-  if(f.reminders===false||!(weigh||photo))return invalid('Reminders are disabled for this account.',403);
+  const workout=can(env,email,f,'workouts'), phase=can(env,email,f,'nutrition');
+  if(f.reminders===false||!(weigh||photo||workout||phase))return invalid('Reminders are disabled for this account.',403);
   if(path==='/subscribe'){
     const keys=b.sub.keys;
     if(![keys?.p256dh,keys?.auth].every(v=>typeof v==='string'&&/^[\w-]{16,256}={0,2}$/.test(v)))return invalid('Incomplete subscription.');
     if(!b.settings || typeof b.settings!=='object')return invalid('Missing settings.');
-    const settings=clean(b.settings);
+    // An older open tab does not know the new controls. Preserve this account's choices.
+    const old=rec?.email===email?rec.settings:{};
+    const settings=clean({workout:old?.workout,phase:old?.phase,...b.settings});
     settings.weigh.on&&=weigh;settings.photo.on&&=photo;
-    const next={sub:{endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}},email,settings,tz:validTz(b.tz)?b.tz:'America/Chicago',done:{...(rec?.done||{}),...pickDone(b.done)},sent:rec?.sent||{}};
+    settings.workout.on&&=workout;settings.phase.on&&=phase;
+    const done={...(rec?.done||{}),...pickDone(b.done)};
+    if(!workout){delete done.workoutDays;delete done.workout}
+    else if(Array.isArray(b.done?.workoutDays)){
+      // A complete snapshot supersedes earlier acknowledgements, including a subsequent undo.
+      done.workoutDays=recentWorkouts(b.done.workoutDays);
+      delete done.workout;
+    }else if(validDate(b.done?.workout))done.workoutDays=recentWorkouts([...(done.workoutDays||[]),b.done.workout]);
+    const next={sub:{endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}},email,settings,tz:validTz(b.tz)?b.tz:'America/Chicago',done,sent:rec?.sent||{}};
     if(!rec||['email','settings','tz','done','sub'].some(p=>JSON.stringify(rec[p])!==JSON.stringify(next[p])))await env.PUSH.put(k,JSON.stringify({...next,updated:Date.now()}));
     return ok();
   }
   if(!rec)return invalid('Not subscribed.',404);
   if(path==='/done'){
-    if(!['weigh','photo'].includes(b.kind)||!validDate(b.date))return invalid('Check the completion date.');
+    if(!['weigh','photo','workout'].includes(b.kind)||!validDate(b.date))return invalid('Check the completion date.');
+    if(b.kind==='workout'){
+      if(!workout)return invalid('Workout reminders are disabled.',403);
+      const dates=rec.done?.workoutDays||[];
+      if(!dates.includes(b.date)){
+        rec.done={...rec.done,workoutDays:recentWorkouts([...dates,b.date])};
+        await env.PUSH.put(k,JSON.stringify(rec));
+      }
+      return ok();
+    }
     await env.PUSH.put('done:'+b.kind+':'+k,b.date,{expirationTtl:DAY_TTL});
     return ok();
   }
@@ -259,6 +284,14 @@ async function checkOne(env,key){
     due.push(['weigh',{title:'Time to weigh in',body:'Fasted, after the bathroom, before food.',url:APP_URL+'#remind=weigh',tag:'fitco-weigh'}]);
   if(allowed('photos')&&s.photo.on&&isPhotoDay(s.photo,date)&&eligible('photo',s.photo.time,p))
     due.push(['photo',{title:'Progress photos today',body:'Front, side and back. Bathroom mirror, fasted.',url:APP_URL+'#remind=photo',tag:'fitco-photo'}]);
+  // Shift calendar labels instead of subtracting 24 hours across DST changes.
+  if(rec.email&&allowed('workouts')&&s.workout?.on&&eligible('workout',s.workout.time)){
+    const yesterday=shiftDate(date,-1);
+    if(yesterday>=s.workout.start&&s.workout.days.includes((dow+6)%7)&&!done.workoutDays?.includes(yesterday))
+      due.push(['workout',{title:'No workout logged yesterday',body:'Check your history or plan your next session.',url:APP_URL+'#remind=workout',tag:'fitco-workout'}]);
+  }
+  if(rec.email&&allowed('nutrition')&&s.phase?.on&&eligible('phase',s.phase.time)&&s.phase.dates.includes(shiftDate(date,1)))
+    due.push(['phase',{title:'Diet phase changes tomorrow',body:'Review your calorie and macro targets for tomorrow.',url:APP_URL+'#remind=phase',tag:'fitco-phase'}]);
   if(!due.length)return;
   const recovery=enhanced(f,'reminderRecovery');
   const claim=uuid();
@@ -267,7 +300,9 @@ async function checkOne(env,key){
     for(let i=due.length-1;i>=0;i--)if(!accepted.includes(due[i][0]))due.splice(i,1);
     if(!due.length)return;
   }
-  const msg=due.length===1?due[0][1]:{title:'Weigh-in and progress photos',body:'Weigh in fasted, then front, side and back photos.',url:APP_URL+'#remind=weigh',tag:'fitco-both'};
+  const msg=due.length===1?due[0][1]:due.some(([k])=>k==='workout'||k==='phase')?
+    {title:'Your reminders',body:due.map(([,m])=>m.title).join(' · '),url:due[0][1].url,tag:'fitco-summary'}:
+    {title:'Weigh-in and progress photos',body:'Weigh in fasted, then front, side and back photos.',url:APP_URL+'#remind=weigh',tag:'fitco-both'};
   const r=await deliver(env,key,rec,msg);
   if(recovery)await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0]),status:r.status});
   // Retry only inside the original one-hour window at the next 15-minute tick.
@@ -281,12 +316,19 @@ function validDate(v){
   const d=new Date(v+'T00:00:00Z');
   return Number.isFinite(+d)&&d.toISOString().slice(0,10)===v;
 }
+const recentWorkouts=dates=>[...new Set(dates.filter(validDate))].sort().slice(-3);
+const shiftDate=(date,days)=>new Date(Date.parse(date+'T00:00:00Z')+days*86400000).toISOString().slice(0,10);
 /* ---- settings ---- */
 function clean(x) {
-  x = x || {}; const w = x.weigh || {}, p = x.photo || {};
-  const t = (v, d) => /^\d{1,2}:\d{2}$/.test(String(v || '')) ? String(v) : d;
+  x = x || {}; const w = x.weigh || {}, p = x.photo || {}, workout=x.workout||{}, phase=x.phase||{};
+  const days=[...new Set((Array.isArray(workout.days)?workout.days:[]).filter(d=>Number.isInteger(d)&&d>=0&&d<=6))].sort();
+  const dates=[...new Set((Array.isArray(phase.dates)?phase.dates:[]).filter(validDate))].sort();
+  const start=validDate(workout.start)?workout.start:'';
+  const t = (v, d) => /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(String(v || '')) ? String(v) : d;
   return { weigh: { on: !!w.on, time: t(w.time, '07:00'), days: (Array.isArray(w.days) ? w.days : []).map(Number).filter((n) => n >= 0 && n <= 6) },
     photo: { on: !!p.on, time: t(p.time, '08:00'), anchor: /^\d{4}-\d{2}-\d{2}$/.test(p.anchor || '') ? p.anchor : '', every: Math.max(1, Math.min(60, Number(p.every) || 14)) },
+    workout:{on:workout.on===true&&!!start&&days.length>0,time:t(workout.time,'08:00'),days,start},
+    phase:{on:phase.on===true,time:t(phase.time,'18:00'),dates},
     quiet:{on:!!x.quiet?.on,start:t(x.quiet?.start,"22:00"),end:t(x.quiet?.end,"06:00")},snoozeUntil:Math.min(Date.now()+86400000,+x.snoozeUntil||0),skipIfDone: x.skipIfDone !== false };
 }
 const pickDone = (d) => { const o = {}; for (const k of ['weigh', 'photo']) if (d && /^\d{4}-\d{2}-\d{2}$/.test(d[k] || '')) o[k] = d[k]; return o; };
