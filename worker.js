@@ -173,6 +173,7 @@ export default {
       if(path==='/invite/step')return json(...await markStep(env,who,b.invite,b.step,f));
       if(path==='/log')return json(...await addLog(env,b,who,await hash(email),ctx));
       if(path==='/unsubscribe')return json(...await pushAction(env,b,path,email,f));
+      if(path==='/leave')return json(...await leave(env,b,email,admin));
       if(f.workerControls===false)return json(...invalid('Your coach paused photo reading and reminders.',403));
       if(path==='/read-photo'){
         if(!can(env,email,f,'nutrition')||f.photoRead===false||f.scanBudget===false||['manual','muse'].includes(f.aiMode))return json(...invalid('Photo reading is unavailable for this account.',403));
@@ -491,15 +492,24 @@ async function readPhoto(env,b,who,f){
   }
   return [{error:"Photo reading is temporarily unavailable. Retry later or enter the values manually.",busy:true,tried,...(routed?{timing}:{})},503];
 }
+/* The public ID of the FitCo sign-in in Google Cloud. A Google sign-in made for any other app is refused. */
+const CLIENT_ID='310670346845-b8l3qdqudq8dokqnmvchhc0ca6pf2ahf.apps.googleusercontent.com';
+const checked=new Map();
 async function whoIs(env, token, privileged=false) {
   if (!token || typeof token !== 'string' || token.length > 4096) return null;
-  const tk = 'tok:' + await hash(token), have = await env.PUSH.get(tk, 'json'); if (!privileged&&have) return have;
+  /* Remember a checked sign-in in memory for 3 minutes. It used to be saved to storage, which used up the free
+     daily writes (1,000) at about 24 an hour for each person with the app open. */
+  const tk = await hash(token), have = checked.get(tk); if (!privileged&&have&&have.until>Date.now()) return have.who;
+  const about = await fetch('https://oauth2.googleapis.com/tokeninfo?access_token=' + encodeURIComponent(token));
+  if (!about.ok) return null;
+  const app = await about.json().catch(() => ({}));
+  if (![app.aud, app.azp].includes(env.GOOGLE_CLIENT_ID || CLIENT_ID)) return null;
   const r = await fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)', { headers: { Authorization: 'Bearer ' + token } });
   if (!r.ok) return null;
   const j = await r.json().catch(() => ({})), u = j.user || {};
   if (!u.emailAddress) return null;
   const who = { email: String(u.emailAddress).toLowerCase(), name: String(u.displayName || '').slice(0, 80) };
-  if(!privileged)await env.PUSH.put(tk, JSON.stringify(who), { expirationTtl: 180 });
+  if(!privileged){if(checked.size>500)checked.clear();checked.set(tk,{who,until:Date.now()+180000})}
   return who;
 }
 async function adminUsers(env) {
@@ -590,10 +600,34 @@ async function me(env,b,who,flags,admin){
   // 2.3.3: remember which app version each person last opened, for the admin person summary.
   if(['tracker','fitness'].includes(b.app)&&/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(b.version||''))user.versions={...old.versions,[b.app]:b.version};
   if(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]+/.test(b.sheet))user.sheet=cut(b.sheet,220);
-  if(old.invite!==user.invite||old.sheet!==user.sheet||!old.apps?.[b.app]||old.versions?.[b.app]!==user.versions?.[b.app]||user.last-old.last>60000)await env.PUSH.put(key,JSON.stringify(user));
+  if(old.invite!==user.invite||old.sheet!==user.sheet||!old.apps?.[b.app]||old.versions?.[b.app]!==user.versions?.[b.app]||user.last-old.last>6*3600000)
+    await env.PUSH.put(key,JSON.stringify(user)).catch(e=>{if(code)throw e;console.error('Usage record skipped',cut(e?.name,50))});   // never block a sign-in over a usage record
   const inv=user.invite?await env.PUSH.get('inv:'+user.invite,'json'):null;
   const access=await readAccess(env,email);
-  return [{...who,admin,...access,linked:!!user.sheet,profile:inv?.email===email&&flags.clientProfiles!==false?inv.profile:null},200]
+  return [{...who,admin,...access,linked:!!user.sheet,sheet:user.sheet||'',profile:inv?.email===email&&flags.clientProfiles!==false?inv.profile:null},200]
+}
+/* Someone is leaving: delete every record that names them. Long log lists are cleared over several calls. */
+async function leave(env,b,email,admin){
+  if(b.confirm!==true)return invalid('Confirm before deleting.');
+  if(admin)return invalid('Admin accounts cannot be deleted here.',403);
+  const wipe=async(prefix,limit,also)=>{
+    let cursor,seen=0;
+    do{
+      const page=await env.PUSH.list({prefix,cursor,limit:100});
+      const mine=(await Promise.all(page.keys.map(async k=>[k.name,await env.PUSH.get(k.name,'json').catch(()=>null)]))).filter(([,v])=>String(v?.email||'').toLowerCase()===email);
+      for(const [name] of mine){if(also)await also(name);await env.PUSH.delete(name)}
+      seen+=page.keys.length;cursor=page.list_complete?null:page.cursor;
+    }while(cursor&&seen<limit);
+    return !!cursor;
+  };
+  await wipe('sub:',500,name=>Promise.all(['next:','attempt:','sent:','done:weigh:','done:photo:'].map(p=>env.PUSH.delete(p+name))));
+  await wipe('inv:',500,async name=>{for(const k of (await env.PUSH.list({prefix:'step:'+name.slice(4)+':'})).keys)await env.PUSH.delete(k.name)});
+  // Continue from where the last call stopped, so a long log cannot run into the request limit.
+  let cursor=typeof b.cursor==='string'?b.cursor:undefined;const page=await env.PUSH.list({prefix:'log:',cursor,limit:200});
+  for(const k of page.keys){const v=await env.PUSH.get(k.name,'json');if(String(v?.email||'').toLowerCase()===email)await Promise.all([env.PUSH.delete(k.name),env.PUSH.delete('resolved:'+k.name)])}
+  if(!page.list_complete)return [{ok:true,more:true,cursor:page.cursor},200];
+  await Promise.all([env.PUSH.delete('flags:'+email),env.PUSH.delete('user:'+email)]);
+  return ok();
 }
 async function adminInvite(env,b,who,f){
   const name=cut(b.name,40).trim(),email=cut(b.email,254).trim().toLowerCase();
@@ -620,10 +654,20 @@ async function updateInvite(env,b){
   await env.PUSH.put('step:'+b.code+':testReady',String(Date.now()),{expirationTtl:LOG_TTL});return ok()
 }
 const scrub=(s,n)=>cut(s,n).replace(/https?:\/\/[^\s]+|(?:Bearer\s+|ya29\.)[^\s]+|data:image[^\s]+/gi,'[removed]');
+const ANON_DAY=24;
+let anon={day:'',n:0};
 async function addLog(env,b,who,id,ctx){
   if(!['activity','report','error'].includes(b.kind))return invalid('Invalid log.');
   if(!who&&b.kind==='activity')return ok();
-  if(!await permit(env,'logs',id,who?300:20))return tooMany();
+  /* Signed-out reports share a small daily allowance (about 5% of the free writes). Once it is used up they are
+     refused from memory, without touching storage. */
+  if(!who){
+    if(anon.day!==dayKey())anon={day:dayKey(),n:0};
+    if(anon.n>=ANON_DAY)return tooMany();
+    if(!anon.n)anon.n=await countKeys(env,'usage:anon:'+dayKey()+':',ANON_DAY);
+    if(++anon.n>ANON_DAY)return tooMany();
+    if(!await permit(env,'anon','all',ANON_DAY))return tooMany();
+  }else if(!await permit(env,'logs',id,300))return tooMany();
   if(b.kind==='report'&&!cut(b.note,1000).trim()&&!cut(b.msg,250).trim())return invalid('Add a description.');
   if(await countKeys(env,'usage:logs:'+dayKey()+':',2001)>2000)return tooMany();
   const t=Date.now(),entry={t,kind:b.kind,email:who?.email||'signed out',app:cut(b.app,20),version:cut(b.version,16),msg:scrub(b.msg,250),detail:scrub(b.detail,1000),note:scrub(b.note,1000),ua:cut(b.ua,120),duration:Math.min(+b.duration||0,300000)};

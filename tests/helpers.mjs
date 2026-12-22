@@ -1,0 +1,14 @@
+/* Runs the real Worker with fake storage and a fake Google. No network. node --test tests/*.mjs */
+import assert from 'node:assert/strict';import fs from 'node:fs';import {test} from 'node:test';
+const W=(await import('data:text/javascript;base64,'+Buffer.from(fs.readFileSync('worker.js','utf8')).toString('base64'))).default;
+export const CLIENT='310670346845-b8l3qdqudq8dokqnmvchhc0ca6pf2ahf.apps.googleusercontent.com',O='https://jsho27-jon.github.io',OWNER=(fs.readFileSync('worker.js','utf8').match(/[\w.]+@gmail\.com/)||[])[0];
+class KV{m=new Map();c={get:0,put:0,list:0,delete:0};limit=Infinity;async get(k,t){this.c.get++;const v=this.m.get(k);return v==null?null:t==='json'?JSON.parse(v.v):v.v}async put(k,v,o={}){if(++this.c.put>this.limit)throw Error('KV put() limit exceeded for the day.');this.m.set(k,{v:String(v),md:o.metadata})}async delete(k){this.c.delete++;this.m.delete(k)}
+  async list({prefix='',limit=1000,cursor}={}){this.c.list++;const a=[...this.m.keys()].filter(k=>k.startsWith(prefix)).sort(),i=cursor?a.findIndex(k=>k>cursor):0,p=i<0?[]:a.slice(i,i+limit);return {keys:p.map(name=>({name,metadata:this.m.get(name).md})),list_complete:i<0||i+limit>=a.length,cursor:p.at(-1)||''}}}
+const people={own:OWNER,cli:'client@example.com',cl2:'other@example.com'};
+export const world=()=>{const env={PUSH:new KV(),GEMINI_API_KEY:'x'},app={cli:CLIENT,own:CLIENT,cl2:CLIENT};let calls=0;
+  globalThis.fetch=async(u,o={})=>{u=String(u);calls++;if(u.includes('tokeninfo')){const t=new URL(u).searchParams.get('access_token');const k=t.split('-')[0];return people[k]?Response.json({aud:t.includes('-evil')?'999.apps.googleusercontent.com':app[k],azp:t.includes('-evil')?'999.apps.googleusercontent.com':app[k],expires_in:3000}):new Response('{}',{status:400})}
+    if(u.includes('drive/v3/about')){const k=(o.headers.Authorization||'').slice(7).split('-')[0];return people[k]?Response.json({user:{emailAddress:people[k],displayName:k}}):new Response('',{status:401})}if(u.includes('fcm.googleapis.com'))return new Response('',{status:201});throw Error('unexpected '+u)};
+  const wait=[];const call=async(path,body,{ip='1.1.1.1'}={})=>{const r=await W.fetch(new Request('https://w.dev'+path,{method:'POST',headers:{Origin:O,'Content-Type':'application/json','CF-Connecting-IP':ip},body:JSON.stringify(body)}),env,{waitUntil:p=>wait.push(p)});await Promise.all(wait.splice(0));return {s:r.status,j:await r.json().catch(()=>({}))}};
+  return {env,call,calls:()=>calls}};
+export const SUB={endpoint:'https://fcm.googleapis.com/fcm/send/abc',keys:{p256dh:'A'.repeat(87),auth:'B'.repeat(22)}},SHEET='https://docs.google.com/spreadsheets/d/abcdefghijklmnopqrstuvwxyz/edit';
+export const invite=async w=>{const r=await w.call('/admin/invite',{token:'own',name:'Cli',email:'client@example.com',flags:{combined:true,nutrition:true,weight:true},revision:0});assert.equal(r.s,200,JSON.stringify(r.j));return r.j.code};
