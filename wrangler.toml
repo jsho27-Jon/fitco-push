@@ -4,6 +4,9 @@ name = "fitco-push"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
+# Old versions must not stay reachable at their own public addresses. They run with the live storage and keys,
+# so a fixed security hole would still be open there.
+preview_urls = false
 
 # Every 15 minutes: send any weigh-in / photo reminder that is due.
 [triggers]
