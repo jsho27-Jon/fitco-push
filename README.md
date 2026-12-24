@@ -51,3 +51,18 @@ Two features, both off until an admin turns on `coachNudge` or `smartDrift` for 
 - The rules between `drift:start` and `drift:end` are the same function as `drift.js` in `cut-tracker`. Change both, and keep `tests/drift-cases.json` the same in both repos.
 
 Run the tests: `node --test tests/*.test.mjs`. They use made-up accounts and never reach a real server.
+
+## Ask the Coach, any wording (3.2.0)
+
+`POST /ask` with `{token, q}`. Gemini picks one topic from a fixed list, and the phone works out the answer. Gemini never sees a log, a name or an email.
+
+| | |
+|---|---|
+| Who | Only people with `coachQuestions` and `coachWording` on, Worker processing on, and the photo reader not set to manual. Admins need the switches too |
+| Sent to Google | The typed question, 160 characters at most, and the list of topics |
+| Kept here | One record a day, `ask:DATE`, with a count for each person (as a hash). No question text. Gone within three days |
+| Limits | 20 a day each, 100 in all. They also count toward the 300 shared reads, so photos and questions together stay under it |
+| Cost | One read, one write and no listing for each question. Same free `GEMINI_API_KEY` as photos |
+| If Gemini is down | 503. The app shows questions to tap, and those work without this server |
+
+`tests/ask-topics.json` is the same file as in the app repo. Change both.

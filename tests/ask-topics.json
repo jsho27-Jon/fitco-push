@@ -1,0 +1,42 @@
+{
+ "topics": [
+  "bestLift",
+  "changeWorkout",
+  "exercisesFor",
+  "foodAverage",
+  "lastTrained",
+  "liftTrend",
+  "link",
+  "macros",
+  "proteinHit",
+  "proteinIdeas",
+  "stalled",
+  "volume",
+  "weightAverage",
+  "weightPace",
+  "workoutCount"
+ ],
+ "muscles": [
+  "Upper chest",
+  "Chest",
+  "Lats",
+  "Traps",
+  "Upper back",
+  "Lower back",
+  "Back",
+  "Side delts",
+  "Rear delts",
+  "Front delts",
+  "Shoulders",
+  "Biceps",
+  "Triceps",
+  "Forearms",
+  "Arms",
+  "Quads",
+  "Hamstrings",
+  "Glutes",
+  "Calves",
+  "Legs",
+  "Abs"
+ ]
+}
