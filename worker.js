@@ -122,7 +122,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'3.2.0',build:1,can:CAN});
+        if(path==='/version')return json({service:'fitco-push',version:'3.2.1',build:1,can:CAN});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -303,7 +303,7 @@ async function checkOne(env,key){
   const [ack,w,p]=await Promise.all([env.PUSH.get('sent:'+key,'json'),env.PUSH.get('done:weigh:'+key),env.PUSH.get('done:photo:'+key)]);
   const sent=ack||rec.sent||{}, done=rec.done||{},due=[];
   const allowed=(k)=>!rec.email||can(env,rec.email,f,k); // Legacy subscriptions link on next account sync.
-  if(rec.email&&f.coachNudge===true&&f.pauseEnhancements!==true&&s.nudges?.length)await sendNudges(env,key,rec,sent,{date,mins,dow});
+  if(rec.email&&enhanced(f,'coachNudge')&&s.nudges?.length)await sendNudges(env,key,rec,sent,{date,mins,dow});
   const eligible=(k,t,d)=>mins>=hm(t)&&mins<hm(t)+60&&sent[k]!==date&&!(s.skipIfDone&&(d===date||done[k]===date));
   if(allowed('weight')&&s.weigh.on&&s.weigh.days.includes(dow)&&eligible('weigh',s.weigh.time,w))
     due.push(['weigh',{title:'Time to weigh in',body:'Fasted, after the bathroom, before food.',url:APP_URL+'#remind=weigh',tag:'fitco-weigh'}]);
@@ -388,7 +388,7 @@ function cleanDrift(x){
   return {date:x.date,phase:one(x.phase,['cut','minicut','maintenance','bulk']),maint:x.maint===true,kcal:num(x.kcal,30000),kcalGoal:num(x.kcalGoal,20000),protein:num(x.protein,3000),proteinGoal:num(x.proteinGoal,2000),
     foods:num(x.foods,500),supper:x.supper===true,train:x.train===true,session:one(x.session,['none','started','done','skipped','rest'])};
 }
-const driftAllowed=(env,email,f)=>f.smartDrift===true&&f.pauseEnhancements!==true&&f.workerControls!==false&&f.reminders!==false&&(can(env,email,f,'nutrition')||can(env,email,f,'workouts'));
+const driftAllowed=(env,email,f)=>enhanced(f,'smartDrift')&&f.workerControls!==false&&f.reminders!==false&&(can(env,email,f,'nutrition')||can(env,email,f,'workouts'));
 async function driftSave(env,b,email,f){
   const key=await driftKey(email);
   if(b.on!==true||!driftAllowed(env,email,f)){await env.PUSH.delete(key);return b.on===true?invalid('Smart Drift is turned off for this account.',403):ok()}
