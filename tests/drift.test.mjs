@@ -57,3 +57,8 @@ test('the free daily writes are safe: same numbers cost nothing, a day has a lim
   let ok=0;for(let i=0;i<120;i++)if((await s.send({kcal:900+i},at('09:'+String(10+Math.floor(i/3)))+'')).s===200)ok++;assert.ok(ok<=80,'accepted '+ok);
   const reads=s.w.env.PUSH.c.get;await s.w.cron(at('10:00'));assert.ok(s.w.env.PUSH.c.get-reads<=10,'only the two phones’ own reminders: '+(s.w.env.PUSH.c.get-reads));
 });
+
+test('321 default availability creates no Drift record until explicit opt-in',async()=>{
+ const s=await setup();await s.w.env.PUSH.put('flags:client@example.com',JSON.stringify({nutrition:true,workouts:true}));assert.deepEqual(await s.evening(),[]);assert.equal([...s.w.env.PUSH.m.keys()].some(k=>k.startsWith('drift:')),false);
+ assert.equal((await s.send(OPEN,at('12:00'))).s,200);assert.equal((await s.evening()).length,1);
+});

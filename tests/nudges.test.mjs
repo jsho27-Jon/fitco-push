@@ -29,7 +29,7 @@ test('midnight, clock changes and travel never send one twice or on the wrong da
   let save;({w,got,save}=await setup([N(1,{date:'2026-12-24'})]));await w.cron('2026-12-24T21:00:00-06:00');assert.equal((await got()).length,1);await save([N(1,{date:'2026-12-24'})],'2026-12-24T21:20:00-06:00','America/Los_Angeles');await w.cron('2026-12-24T21:00:00-08:00');assert.deepEqual(await got(),[],'flying west does not repeat it');
 });
 test('the switch, the pause, quiet hours and snooze all stop it, and an older app keeps the list',async()=>{
-  for(const flags of [{coachNudge:false},{coachNudge:null},{pauseEnhancements:true},{workerControls:false},{reminders:false}]){const w=world(),p=await phone();await w.env.PUSH.put('flags:client@example.com',JSON.stringify({weight:true,coachNudge:true}));await w.call('/subscribe',{token:'cli',sub:p.sub,settings:{nudges:[N(1,{days:EVERY})]},tz:'America/Chicago'});
+  for(const flags of [{coachNudge:false},{pauseEnhancements:true},{workerControls:false},{reminders:false}]){const w=world(),p=await phone();await w.env.PUSH.put('flags:client@example.com',JSON.stringify({weight:true,coachNudge:true}));await w.call('/subscribe',{token:'cli',sub:p.sub,settings:{nudges:[N(1,{days:EVERY})]},tz:'America/Chicago'});
     const f={weight:true,coachNudge:true,...flags};if(f.coachNudge===null)delete f.coachNudge;await w.env.PUSH.put('flags:client@example.com',JSON.stringify(f));await w.cron('2026-12-24T21:00:00-06:00');assert.equal(w.sent.length,0,JSON.stringify(flags))}
   const quiet=await setup([N(1,{days:EVERY})],{settings:{quiet:{on:true,start:'20:00',end:'06:00'}}});await quiet.w.cron('2026-12-24T21:00:00-06:00');assert.deepEqual(await quiet.got(),[]);
   const {w,got,p}=await setup([N(1,{days:EVERY})]);await w.call('/subscribe',{token:'cli',sub:p.sub,settings:{weigh:{on:true,time:'07:00',days:[1]}},tz:'America/Chicago'});await w.cron('2026-12-24T21:00:00-06:00');assert.deepEqual(names(await got()),['Nudge 1'],'an older app does not wipe the list');
@@ -43,4 +43,9 @@ test('nobody can read, change or trigger another person’s nudges',async()=>{
   const {w,p,got}=await setup([N(1,{days:EVERY,text:'Private words'})]);await w.env.PUSH.put('flags:other@example.com',JSON.stringify({weight:true,coachNudge:true}));
   for(const [path,body] of [['/subscribe',{sub:p.sub,settings:{nudges:[]}}],['/unsubscribe',{endpoint:p.sub.endpoint}],['/status',{endpoint:p.sub.endpoint}],['/test',{endpoint:p.sub.endpoint}]])assert.equal((await w.call(path,{token:'cl2',...body})).s,403,path);assert.equal((await w.call('/subscribe',{token:'bad',sub:p.sub,settings:{nudges:[]}})).s,401);
   await w.cron('2026-12-24T21:00:00-06:00');assert.equal((await got())[0].body,'Private words');const kept=[...w.env.PUSH.m].filter(([k,v])=>v.v.includes('Private words')).map(([k])=>k.split(':')[0]);assert.deepEqual(kept,['sub'],'the words are only in the person’s own settings');
+});
+
+test('321 default availability creates no nudges; only explicitly configured reminders are sent',async()=>{
+  const s=await setup([]);await s.w.env.PUSH.put('flags:client@example.com',JSON.stringify({weight:true}));await s.w.cron('2026-12-24T21:00:00-06:00');assert.deepEqual(await s.got(),[]);
+  const t=await setup([N(1,{days:EVERY})]);await t.w.env.PUSH.put('flags:client@example.com',JSON.stringify({weight:true}));await t.w.cron('2026-12-24T21:00:00-06:00');assert.deepEqual(names(await t.got()),['Nudge 1']);
 });
