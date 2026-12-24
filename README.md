@@ -33,3 +33,21 @@ Edit `worker.js` in GitHub and commit. Cloudflare redeploys by itself.
 | `/vapid` says the KV namespace PUSH is not bound | The storage didn't attach. Do the KV ID steps under step 3. |
 | The build fails on the cron | Check that `wrangler.toml` still reads exactly `crons = ["*/15 * * * *"]`. |
 | The test works but scheduled reminders never come | Go to Worker → Settings → Trigger Events and check that the `*/15 * * * *` schedule is listed. |
+
+## Coaches Nudge and Smart Drift (3.1.0)
+
+Two features, both off until an admin turns on `coachNudge` or `smartDrift` for a person in People & features. Everything older works as before. An app that does not know them sends nothing new and loses nothing.
+
+| | Coaches Nudge | Smart Drift |
+|---|---|---|
+| Comes in with | `/subscribe`, as `settings.nudges` (20 at most) | `POST /drift`, today's totals as plain numbers |
+| Goes out | At its own minute, each one by itself, up to an hour late | Once a day at the chosen time, only when something is off, to the phone used last |
+| Never twice | Named by the nudge and the day it was meant for | Named by the person and the day |
+| Kept | With the phone's other reminder settings | 48 hours at most. Turning it off deletes it |
+
+- `/version` and `/subscribe` answer with `can`, so the app knows what this server can do.
+- The words travel inside the push, encrypted for that one phone (RFC 8291). The fixed reminders still send an empty push and use `/next`.
+- `/drift` accepts numbers and yes/no values only. Food names, weights and photos have no place in it.
+- The rules between `drift:start` and `drift:end` are the same function as `drift.js` in `cut-tracker`. Change both, and keep `tests/drift-cases.json` the same in both repos.
+
+Run the tests: `node --test tests/*.test.mjs`. They use made-up accounts and never reach a real server.

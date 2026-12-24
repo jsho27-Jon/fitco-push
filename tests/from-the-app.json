@@ -1,0 +1,114 @@
+{
+ "subscribe": {
+  "sub": {
+   "endpoint": "https://fcm.googleapis.com/fcm/send/synthetic",
+   "keys": {
+    "p256dh": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "auth": "bbbbbbbbbbbbbbbbbbbbbb"
+   }
+  },
+  "settings": {
+   "workout": {
+    "on": false,
+    "time": "08:00",
+    "days": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "start": "2026-12-23"
+   },
+   "phase": {
+    "on": false,
+    "time": "18:00",
+    "dates": []
+   },
+   "weigh": {
+    "on": true,
+    "time": "07:00",
+    "days": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   },
+   "photo": {
+    "on": true,
+    "time": "08:00",
+    "anchor": "2026-12-23",
+    "every": 14
+   },
+   "skipIfDone": true,
+   "nudges": [
+    {
+     "id": "my0ma6vbufzr",
+     "name": "Meal prep",
+     "text": "Cook chicken.",
+     "time": "17:30",
+     "days": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    },
+    {
+     "id": "my0ma4iwnhv9",
+     "name": "Stretch “hips”",
+     "text": "Ten minutes. Slowly…",
+     "time": "21:00",
+     "date": "2026-12-23"
+    },
+    {
+     "id": "my0ma3l2lzb0",
+     "name": "Weigh In Tomorrow",
+     "text": "Get the scale out tonight.",
+     "time": "21:00",
+     "date": "2026-12-23"
+    }
+   ]
+  },
+  "tz": "America/Chicago",
+  "done": {
+   "weigh": "2026-12-23",
+   "photo": ""
+  }
+ },
+ "drift": {
+  "on": true,
+  "day": {
+   "date": "2026-12-23",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 900,
+   "kcalGoal": 1900,
+   "protein": 60,
+   "proteinGoal": 120,
+   "foods": 1,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "time": "18:00",
+  "tz": "America/Chicago",
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "endpoint": "https://fcm.googleapis.com/fcm/send/synthetic",
+  "at": 1798059642093
+ }
+}
