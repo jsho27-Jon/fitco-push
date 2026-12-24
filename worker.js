@@ -11,6 +11,8 @@ const BASE_FLAGS = [...MODULES, 'aiMode', 'photoRead','restTimer','specializatio
 const LOG_TTL = 30 * 86400;
 const DAY_TTL = 3 * 86400;
 const dayKey = () => new Date().toISOString().slice(0,10);
+/* What this server can do. The app asks, so a newer app on an older server keeps quiet instead of promising something. */
+const CAN = ['payload','nudges','drift'];
 const cut = (x,n) => String(x == null ? '' : x).slice(0,n);
 const validEmail = x => typeof x === 'string' && x.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x);
 const validCode = x => /^[a-zA-Z0-9_-]{6,40}$/.test(x || '');
@@ -120,7 +122,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'2.3.3',build:1});
+        if(path==='/version')return json({service:'fitco-push',version:'3.1.0',build:1,can:CAN});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -136,7 +138,7 @@ export default {
         return json(...miss());
       }
       if(req.method!=='POST')return json(...miss());
-      const b=await readBody(req,path==='/read-photo'?4010000:16384);
+      const b=await readBody(req,path==='/read-photo'?4010000:path==='/subscribe'?32768:16384);
       if(!b)return json(...invalid('Invalid or oversized request.'));
       const isAdminPath=path.startsWith('/admin/');
       const who=b.token ? await whoIs(env,b.token,isAdminPath) : null;
@@ -179,6 +181,7 @@ export default {
         if(!can(env,email,f,'nutrition')||f.photoRead===false||f.scanBudget===false||['manual','muse'].includes(f.aiMode))return json(...invalid('Photo reading is unavailable for this account.',403));
         return json(...await readPhoto(env,b,who,f));
       }
+      if(path==='/drift')return json(...await driftSave(env,b,email,f));
       if(['/subscribe','/done','/test','/status'].includes(path))return json(...await pushAction(env,b,path,email,f));
       return json(...miss());
     }catch(e){
@@ -194,6 +197,8 @@ export default {
       for(const k of page.keys)ctx.waitUntil(checkOne(env,k.name).catch(e=>console.error('Reminder failure',cut(e?.name,50))));
       cursor=page.list_complete?null:page.cursor;
     }while(cursor)
+    // The time and time zone sit next to each name, so a check that is not due costs no read.
+    for await(const {name,metadata} of listed(env,'drift:'))if(driftDue(metadata))ctx.waitUntil(checkDrift(env,name).catch(e=>console.error('Drift failure',cut(e?.name,50))));
   }
 };
 
@@ -226,7 +231,7 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
     if(!b.settings || typeof b.settings!=='object')return invalid('Missing settings.');
     // An older open tab does not know the new controls. Preserve this account's choices.
     const old=rec?.email===email?rec.settings:{};
-    const settings=clean({workout:old?.workout,phase:old?.phase,...b.settings});
+    const settings=clean({workout:old?.workout,phase:old?.phase,nudges:old?.nudges,...b.settings});
     settings.weigh.on&&=weigh;settings.photo.on&&=photo;
     settings.workout.on&&=workout;settings.phase.on&&=phase;
     const done={...(rec?.done||{}),...pickDone(b.done)};
@@ -238,7 +243,7 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
     }else if(validDate(b.done?.workout))done.workoutDays=recentWorkouts([...(done.workoutDays||[]),b.done.workout]);
     const next={sub:{endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}},email,settings,tz:validTz(b.tz)?b.tz:'America/Chicago',done,sent:rec?.sent||{}};
     if(!rec||['email','settings','tz','done','sub'].some(p=>JSON.stringify(rec[p])!==JSON.stringify(next[p])))await env.PUSH.put(k,JSON.stringify({...next,updated:Date.now()}));
-    return ok();
+    return [{ok:true,can:CAN},200];
   }
   if(!rec)return invalid('Not subscribed.',404);
   if(path==='/done'){
@@ -257,13 +262,15 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
   }
   if(!await permit(env,'test',await hash(email),20))return tooMany();
   const msg={title:'Test reminder',body:'Phone notifications are working.',url:APP_URL,tag:'fitco-test'};
-  const r=await deliver(env,k,rec,msg);
+  const r=await deliver(env,k,rec,msg,b.payload===true);
   return r.ok ? ok() : invalid(r.status?'Push service did not accept the reminder ('+r.status+').':'Could not reach the push service. Check the Worker delivery log.',502)
 }
-async function deliver(env,key,rec,msg){
-  await env.PUSH.put('next:'+key,JSON.stringify(msg),{expirationTtl:3900});
+/* sealed: the text travels inside the push, encrypted for this one phone. Used for anything personal, and when two
+   reminders are due together, so neither can take the other's place. Otherwise the push is empty and the phone asks /next. */
+async function deliver(env,key,rec,msg,sealed=false){
+  if(!sealed)await env.PUSH.put('next:'+key,JSON.stringify(msg),{expirationTtl:3900});
   let result;
-  try{const r=await sendPush(env,rec.sub);result={at:Date.now(),status:r.status,ok:r.ok}}
+  try{const r=await sendPush(env,rec.sub,sealed?msg:null);result={at:Date.now(),status:r.status,ok:r.ok}}
   catch(error){
     // Keep diagnostics in Worker logs. Never store endpoints, auth headers, tokens or keys.
     const diagnostic=String(error?.message||'No message')
@@ -292,6 +299,7 @@ async function checkOne(env,key){
   const [ack,w,p]=await Promise.all([env.PUSH.get('sent:'+key,'json'),env.PUSH.get('done:weigh:'+key),env.PUSH.get('done:photo:'+key)]);
   const sent=ack||rec.sent||{}, done=rec.done||{},due=[];
   const allowed=(k)=>!rec.email||can(env,rec.email,f,k); // Legacy subscriptions link on next account sync.
+  if(rec.email&&f.coachNudge===true&&f.pauseEnhancements!==true&&s.nudges?.length)await sendNudges(env,key,rec,sent,{date,mins,dow});
   const eligible=(k,t,d)=>mins>=hm(t)&&mins<hm(t)+60&&sent[k]!==date&&!(s.skipIfDone&&(d===date||done[k]===date));
   if(allowed('weight')&&s.weigh.on&&s.weigh.days.includes(dow)&&eligible('weigh',s.weigh.time,w))
     due.push(['weigh',{title:'Time to weigh in',body:'Fasted, after the bathroom, before food.',url:APP_URL+'#remind=weigh',tag:'fitco-weigh'}]);
@@ -324,6 +332,123 @@ async function checkOne(env,key){
     await env.PUSH.put('sent:'+key,JSON.stringify(sent),{expirationTtl:DAY_TTL});
   }
 }
+/* ---- Coaches Nudge: reminders a person wrote (switch: coachNudge) ----
+   A nudge is {id,name,text,time,date} once, or {…,days} every week. Each one that is due is its own push with its own text and
+   tag. An occurrence is named by the nudge and the day it was meant for, so a retry, a clock change, a new time zone or midnight
+   can never send it twice or send a different one. */
+function cleanNudges(list){
+  const seen=new Set(),out=[];
+  for(const x of Array.isArray(list)?list.slice(0,40):[]){
+    const id=String(x?.id||''),name=cut(x?.name,40).trim(),time=String(x?.time||'');
+    if(!/^[a-z0-9]{4,24}$/.test(id)||seen.has(id)||!name||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||x.on===false)continue;
+    const days=[...new Set((Array.isArray(x.days)?x.days:[]).filter(d=>Number.isInteger(d)&&d>=0&&d<=6))].sort();
+    if(!days.length&&!validDate(x.date))continue;
+    seen.add(id);out.push({id,name,text:cut(x.text,140).trim(),time,...(days.length?{days}:{date:x.date})});
+    if(out.length===20)break;
+  }
+  return out;
+}
+/* Due from its time until an hour later, also across midnight. */
+function nudgesDue(list,{date,mins,dow}){
+  const out=[];
+  for(const n of list)for(const back of [0,1]){
+    const day=shiftDate(date,-back),late=mins+back*1440-hm(n.time);
+    if(late<0||late>=60||(n.days?!n.days.includes((dow+7-back)%7):n.date!==day))continue;
+    out.push({...n,day});
+  }
+  return out;
+}
+async function sendNudges(env,key,rec,sent,now){
+  const due=nudgesDue(rec.settings.nudges,now).filter(n=>sent['n:'+n.id]!==n.day);
+  let changed=false;
+  for(const n of due){
+    const kind='n:'+n.id,claim=uuid();
+    if(!(await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind]})).accepted.length)continue;
+    const r=await deliver(env,key,rec,{title:n.name,body:n.text,url:APP_URL,tag:'nudge-'+n.id+'-'+n.day,own:true},true);
+    await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind],status:r.status});
+    if([404,410].includes(r.status))return;
+    if(r.ok){sent[kind]=n.day;changed=true}
+  }
+  if(!changed)return;
+  for(const k of Object.keys(sent))if(k.startsWith('n:')&&sent[k]<shiftDate(now.date,-2))delete sent[k];
+  await env.PUSH.put('sent:'+key,JSON.stringify(sent),{expirationTtl:DAY_TTL});
+}
+/* ---- Smart Drift: one look a day at whether something is off (switch: smartDrift) ----
+   The app sends today's totals after a confirmed save: no names of foods, no weights, no photos, no Sheet. One record per
+   person, replaced each time, gone after 48 hours. At the time the person chose, the rules run once. On track, unknown or old
+   numbers mean silence. The alert goes to the phone that sent the newest totals. */
+const DRIFT_TTL=48*3600,driftKey=async email=>'drift:'+await hash(email);
+function cleanDrift(x){
+  const num=(v,max)=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max?v:null,one=(v,all)=>all.includes(v)?v:null;
+  if(!validDate(x?.date))return null;
+  return {date:x.date,phase:one(x.phase,['cut','minicut','maintenance','bulk']),maint:x.maint===true,kcal:num(x.kcal,30000),kcalGoal:num(x.kcalGoal,20000),protein:num(x.protein,3000),proteinGoal:num(x.proteinGoal,2000),
+    foods:num(x.foods,500),supper:x.supper===true,train:x.train===true,session:one(x.session,['none','started','done','skipped','rest'])};
+}
+const driftAllowed=(env,email,f)=>f.smartDrift===true&&f.pauseEnhancements!==true&&f.workerControls!==false&&f.reminders!==false&&(can(env,email,f,'nutrition')||can(env,email,f,'workouts'));
+async function driftSave(env,b,email,f){
+  const key=await driftKey(email);
+  if(b.on!==true||!driftAllowed(env,email,f)){await env.PUSH.delete(key);return b.on===true?invalid('Smart Drift is turned off for this account.',403):ok()}
+  const day=cleanDrift(b.day),time=/^([01]\d|2[0-3]):[0-5]\d$/.test(b.time||'')?b.time:'18:00',tz=validTz(b.tz)?b.tz:'America/Chicago',at=Math.min(Date.now(),Number(b.at)||0);
+  if(!day||!at)return invalid('Check today’s totals.');
+  const food=can(env,email,f,'nutrition'),fit=can(env,email,f,'workouts'),rules={};
+  for(const k of ['log','kcal','protein'])rules[k]=food&&b.rules?.[k]!==false;
+  rules.session=fit&&b.rules?.session!==false;
+  const sub=pushEndpoint(b.endpoint)?'sub:'+await hash(b.endpoint):'',mine=sub?(await env.PUSH.get(sub,'json'))?.email===email:false;
+  return serial(key,async()=>{
+    const old=await env.PUSH.get(key,'json'),here=localNow(tz);
+    // Today's check: '' not yet, 'sent' an alert went out, 'fine' nothing was off, 'quiet' it could not be said on a phone. Only after 'quiet' may the app say it on Today.
+    let [on,said='']=String(await env.PUSH.get('drift-done:'+key)||'').split(' ');if(on!==here.date)said='';
+    if(old&&old.at>at)return [{ok:true,push:old.sub===sub&&mine,said,kept:'newer'},200];
+    // Nothing was known at the check time. The person has the app open now, so a push would only repeat what Today shows.
+    if(!said&&day.date===here.date&&here.mins>=hm(time)&&old?.day.date!==day.date){said='quiet';await env.PUSH.put('drift-done:'+key,here.date+' quiet',{expirationTtl:DAY_TTL})}
+    const next={at,day,time,tz,rules,off:validDate(b.offFrom)&&validDate(b.offTo)?[b.offFrom,b.offTo]:null,sub:mine?sub:'',email,n:old?.day.date===day.date?(old.n||0)+1:1};
+    if(next.n>80)return tooMany();
+    const same=o=>JSON.stringify([o.day,o.time,o.tz,o.rules,o.off,o.sub]);
+    // Same numbers again: write only when the record would otherwise run out.
+    if(!old||same(old)!==same(next)||at-old.at>6*3600000)await env.PUSH.put(key,JSON.stringify(next),{expirationTtl:DRIFT_TTL,metadata:{time,tz}});
+    return [{ok:true,push:mine,said},200];
+  });
+}
+function driftDue(m){
+  if(!m?.time||!validTz(m.tz))return false;
+  const late=localNow(m.tz).mins-hm(m.time);
+  return late>=0&&late<60;
+}
+async function checkDrift(env,key){
+  const rec=await env.PUSH.get(key,'json');
+  if(!rec)return;
+  const {date,mins}=localNow(rec.tz),late=mins-hm(rec.time);
+  if(late<0||late>=60||String(await env.PUSH.get('drift-done:'+key)).startsWith(date))return;
+  const done=(said='quiet')=>env.PUSH.put('drift-done:'+key,date+' '+said,{expirationTtl:DAY_TTL});
+  const f=await getFlags(env,rec.email);
+  if(!driftAllowed(env,rec.email,f))return;
+  const off=rec.off&&date>=rec.off[0]&&date<=rec.off[1];
+  if(!off&&rec.day.date!==date)return done();   // nothing is known about today, so nothing is said
+  const msg=off?null:drift(rec.day,rec.rules);
+  if(!msg)return done('fine');
+  const phone=rec.sub&&await env.PUSH.get(rec.sub,'json');
+  if(!phone||phone.email!==rec.email||!pushEndpoint(phone.sub?.endpoint))return done();   // no phone to send to: the app shows it on Today instead
+  if(enhanced(f,'smartReminders')&&isQuiet(phone.settings||{},mins))return done();
+  const claim=uuid();
+  if(!(await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:['drift']})).accepted.length)return;
+  const r=await deliver(env,rec.sub,phone,{title:msg.title,body:msg.body,url:APP_URL+'#remind='+msg.go,tag:'drift-'+date,own:true},true);
+  await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:['drift'],status:r.status});
+  if(r.ok||[404,410].includes(r.status))await done(r.ok?'sent':'quiet');
+}
+/* The rules. The app has the same function in drift.js. tests/drift-cases.json checks that both say the same. */
+/* drift:start */
+function drift(day,rules){
+  const n=x=>Math.round(x).toLocaleString('en-US'),hits=[];
+  const food=day.kcal!=null&&day.kcalGoal>0&&day.foods!=null,share=food?day.kcal/day.kcalGoal:0,gap=Math.round((day.proteinGoal||0)-(day.protein||0));
+  if(rules.log&&food&&(day.foods===0||share<.25))hits.push({rule:'log',go:'food',title:day.foods===0?'Nothing logged today':'Only '+n(day.kcal)+' calories logged',body:(day.foods===0?'':'Your target is '+n(day.kcalGoal)+'. ')+'Log what you remember. Rough amounts are fine.',short:'food is not logged'});
+  if(rules.kcal&&food&&/^(cut|minicut)$/.test(day.phase)&&!day.maint&&day.foods>0&&day.kcal>=day.kcalGoal&&!day.supper)hits.push({rule:'kcal',go:'food',title:'Today’s calories are used',body:n(day.kcal)+' of '+n(day.kcalGoal)+', and supper is not logged. Chicken or fish with vegetables is about 300.',short:'today’s calories are used'});
+  if(rules.protein&&food&&day.proteinGoal>0&&day.protein!=null&&share>=.6&&gap>=35)hits.push({rule:'protein',go:'food',title:'Protein is '+gap+' g short',body:n(day.protein)+' of '+n(day.proteinGoal)+' g so far. '+(gap>60?'5 oz of cooked chicken and a scoop of whey is about 70 g.':'5 oz of cooked chicken is about 45 g.'),short:'protein is '+gap+' g short'});
+  if(rules.session&&day.train&&day.session==='none')hits.push({rule:'session',go:'workout',title:'Today’s workout is still open',body:'Train now, or tap Skip on Today. It stays next in line.',short:'today’s workout is still open'});
+  if(!hits.length)return null;
+  const [first,...more]=hits;
+  return {rule:first.rule,go:first.go,title:first.title,body:first.body+(more.length?' Also, '+more.map(h=>h.short).join(' and ')+'.':''),rules:hits.map(h=>h.rule)};
+}
+/* drift:end */
 function validDate(v){
   if(typeof v!=='string'||!/^\d{4}-\d\d-\d\d$/.test(v))return false;
   const d=new Date(v+'T00:00:00Z');
@@ -342,7 +467,8 @@ function clean(x) {
     photo: { on: !!p.on, time: t(p.time, '08:00'), anchor: /^\d{4}-\d{2}-\d{2}$/.test(p.anchor || '') ? p.anchor : '', every: Math.max(1, Math.min(60, Number(p.every) || 14)) },
     workout:{on:workout.on===true&&!!start&&days.length>0,time:t(workout.time,'08:00'),days,start},
     phase:{on:phase.on===true,time:t(phase.time,'18:00'),dates},
-    quiet:{on:!!x.quiet?.on,start:t(x.quiet?.start,"22:00"),end:t(x.quiet?.end,"06:00")},snoozeUntil:Math.min(Date.now()+86400000,+x.snoozeUntil||0),skipIfDone: x.skipIfDone !== false };
+    quiet:{on:!!x.quiet?.on,start:t(x.quiet?.start,"22:00"),end:t(x.quiet?.end,"06:00")},snoozeUntil:Math.min(Date.now()+86400000,+x.snoozeUntil||0),skipIfDone: x.skipIfDone !== false,
+    ...(Array.isArray(x.nudges)?{nudges:cleanNudges(x.nudges)}:{}) };
 }
 const pickDone = (d) => { const o = {}; for (const k of ['weigh', 'photo']) if (d && /^\d{4}-\d{2}-\d{2}$/.test(d[k] || '')) o[k] = d[k]; return o; };
 const hm = (s) => { const m = String(s).match(/^(\d{1,2}):(\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) : 0; };
@@ -358,11 +484,26 @@ function isPhotoDay(p, date) {
 }
 
 /* ---- Web Push with VAPID (no payload, so no message encryption is needed) ---- */
-async function sendPush(env, sub) {
+async function sendPush(env, sub, msg) {
   // Workers with our compatibility date reject redirect:error. Never forward credentials.
   const k = await vapidKeys(env), aud = new URL(sub.endpoint).origin;
   const jwt = await signJwt(k, { aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: CONTACT });
-  return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers: { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal' } });
+  const headers = { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal' };
+  if (!msg) return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers });
+  return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers: { ...headers, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream' }, body: await seal(sub.keys, JSON.stringify(msg)) });
+}
+/* Web Push encryption, RFC 8291 and 8188. Only the phone that made these keys can read the text. Apple and Google cannot. */
+async function seal(keys, text) {
+  const te = new TextEncoder(), join = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+  const un64 = (v) => Uint8Array.from(atob(v.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  const theirs = un64(keys.p256dh), auth = un64(keys.auth), curve = { name: 'ECDH', namedCurve: 'P-256' };
+  const mine = await crypto.subtle.generateKey(curve, true, ['deriveBits']), pub = new Uint8Array(await crypto.subtle.exportKey('raw', mine.publicKey));
+  const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', theirs, curve, false, []) }, mine.privateKey, 256);
+  const hkdf = async (salt, from, info, n) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await crypto.subtle.importKey('raw', from, 'HKDF', false, ['deriveBits']), n * 8));
+  const root = await hkdf(auth, secret, join(te.encode('WebPush: info\0'), theirs, pub), 32), salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await hkdf(salt, root, te.encode('Content-Encoding: aes128gcm\0'), 16), iv = await hkdf(salt, root, te.encode('Content-Encoding: nonce\0'), 12);
+  const body = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']), join(te.encode(text), Uint8Array.of(2)));
+  return join(salt, Uint8Array.of(0, 0, 16, 0, pub.length), pub, new Uint8Array(body));
 }
 async function vapidKeys(env) {
   const have = await env.PUSH.get('vapid', 'json'); if (have) return have;
@@ -626,7 +767,8 @@ async function leave(env,b,email,admin){
   let cursor=typeof b.cursor==='string'?b.cursor:undefined;const page=await env.PUSH.list({prefix:'log:',cursor,limit:200});
   for(const k of page.keys){const v=await env.PUSH.get(k.name,'json');if(String(v?.email||'').toLowerCase()===email)await Promise.all([env.PUSH.delete(k.name),env.PUSH.delete('resolved:'+k.name)])}
   if(!page.list_complete)return [{ok:true,more:true,cursor:page.cursor},200];
-  await Promise.all([env.PUSH.delete('flags:'+email),env.PUSH.delete('user:'+email)]);
+  const mine=await driftKey(email);
+  await Promise.all([env.PUSH.delete('flags:'+email),env.PUSH.delete('user:'+email),env.PUSH.delete(mine),env.PUSH.delete('drift-done:'+mine)]);
   return ok();
 }
 async function adminInvite(env,b,who,f){

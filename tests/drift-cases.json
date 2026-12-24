@@ -1,0 +1,704 @@
+[
+ {
+  "name": "on track",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "on track on a finished training day",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "done"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "nothing logged",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 0,
+   "kcalGoal": 2050,
+   "protein": 0,
+   "proteinGoal": 165,
+   "foods": 0,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "log"
+   ],
+   "go": "food",
+   "title": "Nothing logged today",
+   "body": "Log what you remember. Rough amounts are fine."
+  }
+ },
+ {
+  "name": "almost nothing logged",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 400,
+   "kcalGoal": 2050,
+   "protein": 30,
+   "proteinGoal": 165,
+   "foods": 2,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "log"
+   ],
+   "go": "food",
+   "title": "Only 400 calories logged",
+   "body": "Your target is 2,050. Log what you remember. Rough amounts are fine."
+  }
+ },
+ {
+  "name": "exactly a quarter is enough",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 512.5,
+   "kcalGoal": 2050,
+   "protein": 40,
+   "proteinGoal": 165,
+   "foods": 3,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "calories used before supper",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 2080,
+   "kcalGoal": 2050,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "kcal"
+   ],
+   "go": "food",
+   "title": "Today’s calories are used",
+   "body": "2,080 of 2,050, and supper is not logged. Chicken or fish with vegetables is about 300."
+  }
+ },
+ {
+  "name": "calories exactly used, in a mini cut",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "minicut",
+   "maint": false,
+   "kcal": 1800,
+   "kcalGoal": 1800,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "kcal"
+   ],
+   "go": "food",
+   "title": "Today’s calories are used",
+   "body": "1,800 of 1,800, and supper is not logged. Chicken or fish with vegetables is about 300."
+  }
+ },
+ {
+  "name": "supper is logged",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 2400,
+   "kcalGoal": 2050,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": true,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "maintenance has no calorie alert",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "maintenance",
+   "maint": false,
+   "kcal": 2400,
+   "kcalGoal": 2050,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "a maintenance day inside a cut",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": true,
+   "kcal": 2400,
+   "kcalGoal": 2050,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "a bulk has no calorie alert",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "bulk",
+   "maint": false,
+   "kcal": 3400,
+   "kcalGoal": 3000,
+   "protein": 150,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "protein exactly 35 g short at exactly 60 percent",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1230,
+   "kcalGoal": 2050,
+   "protein": 130,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "protein"
+   ],
+   "go": "food",
+   "title": "Protein is 35 g short",
+   "body": "130 of 165 g so far. 5 oz of cooked chicken is about 45 g."
+  }
+ },
+ {
+  "name": "protein 34 g short",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 131,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "too early in the day to judge protein",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1200,
+   "kcalGoal": 2050,
+   "protein": 60,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "protein far short",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1600,
+   "kcalGoal": 2050,
+   "protein": 80,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "protein"
+   ],
+   "go": "food",
+   "title": "Protein is 85 g short",
+   "body": "80 of 165 g so far. 5 oz of cooked chicken and a scoop of whey is about 70 g."
+  }
+ },
+ {
+  "name": "workout still open",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "session"
+   ],
+   "go": "workout",
+   "title": "Today’s workout is still open",
+   "body": "Train now, or tap Skip on Today. It stays next in line."
+  }
+ },
+ {
+  "name": "workout under way",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "started"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "workout skipped on purpose",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "skipped"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "rest day",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "three things at once make one message",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 2100,
+   "kcalGoal": 2050,
+   "protein": 100,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "kcal",
+    "protein",
+    "session"
+   ],
+   "go": "food",
+   "title": "Today’s calories are used",
+   "body": "2,100 of 2,050, and supper is not logged. Chicken or fish with vegetables is about 300. Also, protein is 65 g short and today’s workout is still open."
+  }
+ },
+ {
+  "name": "nothing logged and an open workout",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 0,
+   "kcalGoal": 2050,
+   "protein": 0,
+   "proteinGoal": 165,
+   "foods": 0,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "log",
+    "session"
+   ],
+   "go": "food",
+   "title": "Nothing logged today",
+   "body": "Log what you remember. Rough amounts are fine. Also, today’s workout is still open."
+  }
+ },
+ {
+  "name": "unknown numbers are never a warning",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": null,
+   "kcalGoal": 2050,
+   "protein": null,
+   "proteinGoal": 165,
+   "foods": null,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "no target set",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 100,
+   "kcalGoal": null,
+   "protein": 140,
+   "proteinGoal": null,
+   "foods": 8,
+   "supper": false,
+   "train": false,
+   "session": "rest"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "unknown food, open workout",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": null,
+   "kcalGoal": 2050,
+   "protein": null,
+   "proteinGoal": 165,
+   "foods": null,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "session"
+   ],
+   "go": "workout",
+   "title": "Today’s workout is still open",
+   "body": "Train now, or tap Skip on Today. It stays next in line."
+  }
+ },
+ {
+  "name": "unknown workout",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 1500,
+   "kcalGoal": 2050,
+   "protein": 140,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": null
+  },
+  "rules": {
+   "log": true,
+   "kcal": true,
+   "protein": true,
+   "session": true
+  },
+  "want": null
+ },
+ {
+  "name": "a rule that is off stays silent",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 2100,
+   "kcalGoal": 2050,
+   "protein": 100,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": false,
+   "protein": false,
+   "session": false
+  },
+  "want": null
+ },
+ {
+  "name": "the next rule speaks when the first is off",
+  "day": {
+   "date": "2026-12-24",
+   "phase": "cut",
+   "maint": false,
+   "kcal": 2100,
+   "kcalGoal": 2050,
+   "protein": 100,
+   "proteinGoal": 165,
+   "foods": 8,
+   "supper": false,
+   "train": true,
+   "session": "none"
+  },
+  "rules": {
+   "log": true,
+   "kcal": false,
+   "protein": true,
+   "session": true
+  },
+  "want": {
+   "rules": [
+    "protein",
+    "session"
+   ],
+   "go": "food",
+   "title": "Protein is 65 g short",
+   "body": "100 of 165 g so far. 5 oz of cooked chicken and a scoop of whey is about 70 g. Also, today’s workout is still open."
+  }
+ }
+]
