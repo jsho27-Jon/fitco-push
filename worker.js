@@ -439,12 +439,14 @@ async function driftSave(env,b,email,f){
   if(b.on!==true){
     // Own timestamp when supplied; legacy clients use server time. Serialize
     // marker writes, not ON writes, so OFF need not wait for a stuck ON.
-    const at=validDriftTime(b.at)?b.at:Date.now();
     return serial(offKey(key),async()=>{
+      const rec=await env.PUSH.get(key,'json');
+      // Today's app sends no time with OFF. A fast phone's saved ON is then dated after the server's clock, so OFF must cover it.
+      const at=validDriftTime(b.at)?b.at:Math.max(Date.now(),validDriftTime(rec?.at)?rec.at:0);
       const prior=await offTime(env,key),latest=Math.max(at,prior);
       if(latest>prior)await env.PUSH.put(offKey(key),JSON.stringify({at:latest}),{expirationTtl:DRIFT_TTL});
-      const rec=await env.PUSH.get(key,'json');
-      if(rec&&(!validDriftTime(rec.at)||rec.at<=latest))await env.PUSH.delete(key);
+      const now=await env.PUSH.get(key,'json');
+      if(now&&(!validDriftTime(now.at)||now.at<=latest))await env.PUSH.delete(key);
       return ok();
     });
   }
