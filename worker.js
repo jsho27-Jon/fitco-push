@@ -42,7 +42,12 @@ function changeAccess(env,email,change){
     const current=await readAccess(env,email);
     const next=revise(current,change);
     if(next.conflict)return next;
+    // Never re-enable a module from previously revoked, retained totals.
+    // Prune before restoring a permission and again after revoking one.
+    const changed=['nutrition','workouts'].some(k=>can(env,email,current.flags,k)!==can(env,email,next.flags,k));
+    if(changed)await pruneDrift(env,email,current.flags);
     await env.PUSH.put('flags:'+email,JSON.stringify({...next.flags,_revision:next.revision}));
+    if(changed)await pruneDrift(env,email,next.flags);
     return next;
   });
 }
@@ -125,7 +130,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'3.2.2',build:1,can:CAN});
+        if(path==='/version')return json({service:'fitco-push',version:'3.2.3',build:1,can:CAN});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -152,6 +157,8 @@ export default {
       if(!who)return json(...invalid('Sign in again.',401));
       const email=who.email, admin=admins(env).includes(email);
       if(isAdminPath && !admin)return json(...invalid('Admins only.',403));
+      // Authenticated opt-out does not depend on the permission record.
+      if(path==='/drift'&&b.on===false)return json(...await driftSave(env,b,email,null));
       const f=await getFlags(env,email);
       if(path==='/me')return json(...await me(env,b,who,f,admin));
       if(path==='/admin/access')return json(...await adminAccess(env,b));
@@ -270,10 +277,11 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
 }
 /* sealed: the text travels inside the push, encrypted for this one phone. Used for anything personal, and when two
    reminders are due together, so neither can take the other's place. Otherwise the push is empty and the phone asks /next. */
-async function deliver(env,key,rec,msg,sealed=false){
-  if(!sealed)await env.PUSH.put('next:'+key,JSON.stringify(msg),{expirationTtl:3900});
+async function deliver(env,key,rec,msg,sealed=false,{contextual=false,guard}={}){
+  // Only contextual reminders need a safe readable fallback for old phones.
+  if(!sealed||contextual)await env.PUSH.put('next:'+key,JSON.stringify(contextual?{title:'The Fit Company',body:'Open the app to see your reminder.',url:APP_URL,tag:'fitco'}:msg),{expirationTtl:3900});
   let result;
-  try{const r=await sendPush(env,rec.sub,sealed?msg:null);result={at:Date.now(),status:r.status,ok:r.ok}}
+  try{const r=await sendPush(env,rec.sub,sealed?msg:null,{contextual,guard});result={at:Date.now(),status:r.status,ok:r.ok}}
   catch(error){
     // Keep diagnostics in Worker logs. Never store endpoints, auth headers, tokens or keys.
     const diagnostic=String(error?.message||'No message')
@@ -327,7 +335,8 @@ async function checkOne(env,key){
   const msg=due.length===1?due[0][1]:due.some(([k])=>k==='workout'||k==='phase')?
     {title:'Your reminders',body:due.map(([,m])=>m.title).join(' · '),url:due[0][1].url,tag:'fitco-summary'}:
     {title:'Weigh-in and progress photos',body:'Weigh in fasted, then front, side and back photos.',url:APP_URL+'#remind=weigh',tag:'fitco-both'};
-  const r=await deliver(env,key,rec,msg);
+  const contextual=due.some(([kind])=>kind==='workout'||kind==='phase');
+  const r=await deliver(env,key,rec,contextual?{...msg,own:true}:msg,contextual,{contextual});
   if(recovery)await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0]),status:r.status});
   // Retry only inside the original one-hour window at the next 15-minute tick.
   if(r.ok){
@@ -380,7 +389,44 @@ async function sendNudges(env,key,rec,sent,now){
    The app sends today's totals after a confirmed save: no names of foods, no weights, no photos, no Sheet. One record per
    person, replaced each time, gone after 48 hours. At the time the person chose, the rules run once. On track, unknown or old
    numbers mean silence. The alert goes to the phone that sent the newest totals. */
-const DRIFT_TTL=48*3600,driftKey=async email=>'drift:'+await hash(email);
+const DRIFT_TTL=48*3600,driftKey=async email=>'drift:'+await hash(email),offKey=key=>'drift-off:'+key;
+const validDriftTime=at=>typeof at==='number'&&Number.isSafeInteger(at)&&at>0;
+const driftConflict=()=>invalid('Smart Drift settings changed. Refresh and try again.',409);
+async function offTime(env,key){
+  const marker=await env.PUSH.get(offKey(key),'json');
+  if(marker==null)return 0;
+  if(!validDriftTime(marker.at))throw Error('Invalid Smart Drift marker');
+  return marker.at;
+}
+// Keep only granted modules' fields and never restore a previously disabled rule.
+function trimDrift(env,email,f,rec){
+  const food=can(env,email,f,'nutrition'),fit=can(env,email,f,'workouts');
+  if(!food&&!fit)return null;
+  const next={...rec,day:{...rec.day},rules:{...rec.rules}};
+  if(!food){
+    for(const k of ['kcal','kcalGoal','protein','proteinGoal','foods','supper','phase','maint'])delete next.day[k];
+    for(const k of ['log','kcal','protein'])next.rules[k]=false;
+  }
+  if(!fit){delete next.day.train;delete next.day.session;next.rules.session=false}
+  return next;
+}
+const sameDrift=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+async function storeTrimmedDrift(env,key,rec,next){
+  if(!next)await env.PUSH.delete(key);
+  else if(!sameDrift(rec,next)){
+    // Do not refresh the full retention window merely because fields were removed.
+    const remaining=Math.max(60,Math.min(DRIFT_TTL,Math.ceil((Math.min(rec.at,Date.now())+DRIFT_TTL*1000-Date.now())/1000)));
+    await env.PUSH.put(key,JSON.stringify(next),{expirationTtl:remaining,metadata:{time:next.time,tz:next.tz}});
+  }
+  return next;
+}
+async function pruneDrift(env,email,f){
+  const key=await driftKey(email);
+  return serial(key,async()=>{
+    const rec=await env.PUSH.get(key,'json');if(!rec)return;
+    return storeTrimmedDrift(env,key,rec,trimDrift(env,email,f,rec));
+  });
+}
 function cleanDrift(x){
   const num=(v,max)=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max?v:null,one=(v,all)=>all.includes(v)?v:null;
   if(!validDate(x?.date))return null;
@@ -390,25 +436,47 @@ function cleanDrift(x){
 const driftAllowed=(env,email,f)=>enhanced(f,'smartDrift')&&f.workerControls!==false&&f.reminders!==false&&(can(env,email,f,'nutrition')||can(env,email,f,'workouts'));
 async function driftSave(env,b,email,f){
   const key=await driftKey(email);
-  if(b.on!==true||!driftAllowed(env,email,f)){await env.PUSH.delete(key);return b.on===true?invalid('Smart Drift is turned off for this account.',403):ok()}
-  const day=cleanDrift(b.day),time=/^([01]\d|2[0-3]):[0-5]\d$/.test(b.time||'')?b.time:'18:00',tz=validTz(b.tz)?b.tz:'America/Chicago',at=Math.min(Date.now(),Number(b.at)||0);
-  if(!day||!at)return invalid('Check today’s totals.');
-  const food=can(env,email,f,'nutrition'),fit=can(env,email,f,'workouts'),rules={};
-  for(const k of ['log','kcal','protein'])rules[k]=food&&b.rules?.[k]!==false;
-  rules.session=fit&&b.rules?.session!==false;
+  if(b.on!==true){
+    // Own timestamp when supplied; legacy clients use server time. Serialize
+    // marker writes, not ON writes, so OFF need not wait for a stuck ON.
+    return serial(offKey(key),async()=>{
+      const rec=await env.PUSH.get(key,'json');
+      // Today's app sends no time with OFF. A fast phone's saved ON is then dated after the server's clock, so OFF must cover it.
+      const at=validDriftTime(b.at)?b.at:Math.max(Date.now(),validDriftTime(rec?.at)?rec.at:0);
+      const prior=await offTime(env,key),latest=Math.max(at,prior);
+      if(latest>prior)await env.PUSH.put(offKey(key),JSON.stringify({at:latest}),{expirationTtl:DRIFT_TTL});
+      const now=await env.PUSH.get(key,'json');
+      if(now&&(!validDriftTime(now.at)||now.at<=latest))await env.PUSH.delete(key);
+      return ok();
+    });
+  }
+  if(!driftAllowed(env,email,f))return invalid('Smart Drift is turned off for this account.',403);
+  const day=cleanDrift(b.day),time=/^([01]\d|2[0-3]):[0-5]\d$/.test(b.time||'')?b.time:'18:00',tz=validTz(b.tz)?b.tz:'America/Chicago',at=b.at;
+  if(!day||!validDriftTime(at))return invalid('Check today’s totals.');
   const sub=pushEndpoint(b.endpoint)?'sub:'+await hash(b.endpoint):'',mine=sub?(await env.PUSH.get(sub,'json'))?.email===email:false;
   return serial(key,async()=>{
+    // Do not cap the phone clock to server time: a fast phone's old ON
+    // would otherwise beat an OFF using the same clock.
+    if(at<=await offTime(env,key))return driftConflict();
+    const permitted=await getFlags(env,email);
+    if(!driftAllowed(env,email,permitted))return invalid('Smart Drift is turned off for this account.',403);
+    const food=can(env,email,permitted,'nutrition'),fit=can(env,email,permitted,'workouts'),rules={};
+    for(const k of ['log','kcal','protein'])rules[k]=food&&b.rules?.[k]!==false;
+    rules.session=fit&&b.rules?.session!==false;
     const old=await env.PUSH.get(key,'json'),here=localNow(tz);
-    // Today's check: '' not yet, 'sent' an alert went out, 'fine' nothing was off, 'quiet' it could not be said on a phone. Only after 'quiet' may the app say it on Today.
     let [on,said='']=String(await env.PUSH.get('drift-done:'+key)||'').split(' ');if(on!==here.date)said='';
     if(old&&old.at>at)return [{ok:true,push:old.sub===sub&&mine,said,kept:'newer'},200];
-    // Nothing was known at the check time. The person has the app open now, so a push would only repeat what Today shows.
     if(!said&&day.date===here.date&&here.mins>=hm(time)&&old?.day.date!==day.date){said='quiet';await env.PUSH.put('drift-done:'+key,here.date+' quiet',{expirationTtl:DAY_TTL})}
-    const next={at,day,time,tz,rules,off:validDate(b.offFrom)&&validDate(b.offTo)?[b.offFrom,b.offTo]:null,sub:mine?sub:'',email,n:old?.day.date===day.date?(old.n||0)+1:1};
+    const next=trimDrift(env,email,permitted,{at,day,time,tz,rules,off:validDate(b.offFrom)&&validDate(b.offTo)?[b.offFrom,b.offTo]:null,sub:mine?sub:'',email,n:old?.day.date===day.date?(old.n||0)+1:1});
     if(next.n>80)return tooMany();
     const same=o=>JSON.stringify([o.day,o.time,o.tz,o.rules,o.off,o.sub]);
-    // Same numbers again: write only when the record would otherwise run out.
-    if(!old||same(old)!==same(next)||at-old.at>6*3600000)await env.PUSH.put(key,JSON.stringify(next),{expirationTtl:DRIFT_TTL,metadata:{time,tz}});
+    const beforeWrite=await offTime(env,key);
+    if(at<=beforeWrite)return driftConflict();
+    if(!old||old.at<=beforeWrite||same(old)!==same(next)||at-old.at>6*3600000)await env.PUSH.put(key,JSON.stringify(next),{expirationTtl:DRIFT_TTL,metadata:{time,tz}});
+    // OFF may have finished while this write was in flight; remove the
+    // resurrected record and make the stale response an explicit error.
+    const marker=await offTime(env,key);
+    if(at<=marker){const current=await env.PUSH.get(key,'json');if(current&&current.at<=marker)await env.PUSH.delete(key);return driftConflict()}
     return [{ok:true,push:mine,said},200];
   });
 }
@@ -418,23 +486,36 @@ function driftDue(m){
   return late>=0&&late<60;
 }
 async function checkDrift(env,key){
-  const rec=await env.PUSH.get(key,'json');
-  if(!rec)return;
-  const {date,mins}=localNow(rec.tz),late=mins-hm(rec.time);
+  // Always re-read marker and current permissions, including at dispatch.
+  // Errors propagate to scheduled() and no notification is sent.
+  const readCurrent=()=>serial(key,async()=>{
+    const rec=await env.PUSH.get(key,'json');if(!rec)return null;
+    if((!validDriftTime(rec.at)||rec.at<=await offTime(env,key))){await env.PUSH.delete(key);return null}
+    const f=await getFlags(env,rec.email);
+    const trimmed=await storeTrimmedDrift(env,key,rec,trimDrift(env,rec.email,f,rec));
+    return trimmed?{rec:trimmed,f}:null;
+  });
+  const current=await readCurrent();if(!current)return;
+  const {rec,f}=current,{date,mins}=localNow(rec.tz),late=mins-hm(rec.time);
   if(late<0||late>=60||String(await env.PUSH.get('drift-done:'+key)).startsWith(date))return;
   const done=(said='quiet')=>env.PUSH.put('drift-done:'+key,date+' '+said,{expirationTtl:DAY_TTL});
-  const f=await getFlags(env,rec.email);
   if(!driftAllowed(env,rec.email,f))return;
   const off=rec.off&&date>=rec.off[0]&&date<=rec.off[1];
-  if(!off&&rec.day.date!==date)return done();   // nothing is known about today, so nothing is said
+  if(!off&&rec.day.date!==date)return done();
   const msg=off?null:drift(rec.day,rec.rules);
   if(!msg)return done('fine');
   const phone=rec.sub&&await env.PUSH.get(rec.sub,'json');
-  if(!phone||phone.email!==rec.email||!pushEndpoint(phone.sub?.endpoint))return done();   // no phone to send to: the app shows it on Today instead
+  if(!phone||phone.email!==rec.email||!pushEndpoint(phone.sub?.endpoint))return done();
   if(enhanced(f,'smartReminders')&&isQuiet(phone.settings||{},mins))return done();
   const claim=uuid();
   if(!(await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:['drift']})).accepted.length)return;
-  const r=await deliver(env,rec.sub,phone,{title:msg.title,body:msg.body,url:APP_URL+'#remind='+msg.go,tag:'drift-'+date,own:true},true);
+  const guard=async()=>{
+    const latest=await readCurrent();
+    if(!latest||!sameDrift(latest.rec,rec)||!driftAllowed(env,rec.email,latest.f))return false;
+    // OFF can run independently of the record's in-isolate queue.
+    return rec.at>await offTime(env,key);
+  };
+  const r=await deliver(env,rec.sub,phone,{title:msg.title,body:msg.body,url:APP_URL+'#remind='+msg.go,tag:'drift-'+date,own:true},true,{guard});
   await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:['drift'],status:r.status});
   if(r.ok||[404,410].includes(r.status))await done(r.ok?'sent':'quiet');
 }
@@ -487,13 +568,18 @@ function isPhotoDay(p, date) {
 }
 
 /* ---- Web Push with VAPID (no payload, so no message encryption is needed) ---- */
-async function sendPush(env, sub, msg) {
+async function sendPush(env, sub, msg,{contextual=false,guard}={}) {
   // Workers with our compatibility date reject redirect:error. Never forward credentials.
   const k = await vapidKeys(env), aud = new URL(sub.endpoint).origin;
   const jwt = await signJwt(k, { aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: CONTACT });
   const headers = { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal' };
-  if (!msg) return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers });
-  return fetch(sub.endpoint, {redirect:"manual", method: 'POST', headers: { ...headers, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream' }, body: await seal(sub.keys, JSON.stringify(msg)) });
+  let body;
+  if(msg){try{body=await seal(sub.keys,JSON.stringify(msg))}catch(e){if(!contextual)throw e}}
+  // No contextual plaintext fallback; old or unusable phones get the
+  // generic slot via an empty push. Guard AFTER signing and sealing.
+  if(guard&&!await guard())return {status:0,ok:false};
+  if(!body)return fetch(sub.endpoint,{redirect:"manual",method:'POST',headers});
+  return fetch(sub.endpoint,{redirect:"manual",method:'POST',headers:{...headers,'Content-Encoding':'aes128gcm','Content-Type':'application/octet-stream'},body});
 }
 /* Web Push encryption, RFC 8291 and 8188. Only the phone that made these keys can read the text. Apple and Google cannot. */
 async function seal(keys, text) {
@@ -754,25 +840,60 @@ async function me(env,b,who,flags,admin){
 async function leave(env,b,email,admin){
   if(b.confirm!==true)return invalid('Confirm before deleting.');
   if(admin)return invalid('Admin accounts cannot be deleted here.',403);
-  const wipe=async(prefix,limit,also)=>{
-    let cursor,seen=0;
-    do{
-      const page=await env.PUSH.list({prefix,cursor,limit:100});
-      const mine=(await Promise.all(page.keys.map(async k=>[k.name,await env.PUSH.get(k.name,'json').catch(()=>null)]))).filter(([,v])=>String(v?.email||'').toLowerCase()===email);
-      for(const [name] of mine){if(also)await also(name);await env.PUSH.delete(name)}
-      seen+=page.keys.length;cursor=page.list_complete?null:page.cursor;
-    }while(cursor&&seen<limit);
-    return !!cursor;
-  };
-  await wipe('sub:',500,name=>Promise.all(['next:','attempt:','sent:','done:weigh:','done:photo:'].map(p=>env.PUSH.delete(p+name))));
-  await wipe('inv:',500,async name=>{for(const k of (await env.PUSH.list({prefix:'step:'+name.slice(4)+':'})).keys)await env.PUSH.delete(k.name)});
-  // Continue from where the last call stopped, so a long log cannot run into the request limit.
-  let cursor=typeof b.cursor==='string'?b.cursor:undefined;const page=await env.PUSH.list({prefix:'log:',cursor,limit:200});
-  for(const k of page.keys){const v=await env.PUSH.get(k.name,'json');if(String(v?.email||'').toLowerCase()===email)await Promise.all([env.PUSH.delete(k.name),env.PUSH.delete('resolved:'+k.name)])}
-  if(!page.list_complete)return [{ok:true,more:true,cursor:page.cursor},200];
-  const mine=await driftKey(email);
-  await Promise.all([env.PUSH.delete('flags:'+email),env.PUSH.delete('user:'+email),env.PUSH.delete(mine),env.PUSH.delete('drift-done:'+mine)]);
-  return ok();
+  // Opaque, account-bound continuation handles. Never pass arbitrary client
+  // strings to KV.list; a prior server's raw cursor starts a complete scan.
+  const uid=await hash(email),prefix='leave:'+uid+':';
+  const sections=['sub:','inv:','log:'];
+  return serial('leave:'+uid,async()=>{
+    const supplied=typeof b.cursor==='string'&&/^leave-v1-[a-f0-9]{32}$/.test(b.cursor)?prefix+b.cursor:null;
+    const saved=supplied?await env.PUSH.get(supplied,'json'):null;
+    let section=Number.isInteger(saved?.section)&&saved.section>=0&&saved.section<sections.length?saved.section:0;
+    let cursor=section===saved?.section&&typeof saved?.cursor==='string'?saved.cursor:undefined;
+    let checking=saved?.checking===true,needsCheck=saved?.needsCheck===true,foundWhileChecking=saved?.foundWhileChecking===true;
+    // Count every KV operation in the cleanup loop, reserve generous room
+    // for auth, flags, checkpoints, and final deletions outside it.
+    let ops=0;
+    const call=(method,...args)=>{ops++;return env.PUSH[method](...args)};
+    const more=async()=>{
+      const token='leave-v1-'+uuid();
+      await call('put',prefix+token,JSON.stringify({section,cursor,checking,needsCheck:true,foundWhileChecking}),{expirationTtl:DRIFT_TTL});
+      if(supplied&&saved)await call('delete',supplied);
+      return [{ok:true,more:true,cursor:token},200];
+    };
+    for(;;){
+    for(;section<sections.length;section++,cursor=undefined){
+      const ns=sections[section];
+      do{
+        // At worst 10 reads/deletes per row, with 50 slots.
+        if(ops+501>850)return more();
+        const page=await call('list',{prefix:ns,cursor,limit:50});
+        for(const k of page.keys){
+          const raw=await call('get',k.name);let record;
+          try{record=raw==null?null:JSON.parse(raw)}catch{continue}
+          if(String(record?.email||'').toLowerCase()!==email)continue;
+          if(checking)foundWhileChecking=true;
+          if(ns==='sub:')for(const p of ['next:','attempt:','sent:','done:weigh:','done:photo:','support-attempt:'])await call('delete',p+k.name);
+          if(ns==='inv:')for(const step of ['verified','tracker','fitness','shared','sync','installed','setup','testReady'])await call('delete','step:'+k.name.slice(4)+':'+step);
+          if(ns==='log:')await call('delete','resolved:'+k.name);
+          await call('delete',k.name);
+        }
+        cursor=page.list_complete?undefined:page.cursor;
+        if(!page.list_complete&&!cursor)throw Error('Missing cleanup cursor');
+      }while(cursor);
+    }
+    // A multi-round scan can miss a new record inserted before its cursor.
+    // Repeat a bounded verification sweep; if it removes anything, repeat
+    // once more until a complete sweep found nothing. KV can still lag.
+    if((needsCheck&&!checking)||(checking&&foundWhileChecking)){
+      section=0;cursor=undefined;checking=true;foundWhileChecking=false;continue;
+    }
+    break;
+    }
+    const mine=await driftKey(email);
+    for(const key of [mine,offKey(mine),'drift-done:'+mine,'flags:'+email,'user:'+email])await call('delete',key);
+    if(supplied&&saved)await call('delete',supplied);
+    return ok();
+  });
 }
 async function adminInvite(env,b,who,f){
   const name=cut(b.name,40).trim(),email=cut(b.email,254).trim().toLowerCase();
