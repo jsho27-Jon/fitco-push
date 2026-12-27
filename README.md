@@ -46,7 +46,7 @@ Two features, both off until an admin turns on `coachNudge` or `smartDrift` for 
 | Kept | With the phone's other reminder settings | 48 hours at most. Turning it off deletes it |
 
 - `/version` and `/subscribe` answer with `can`, so the app knows what this server can do.
-- The words travel inside the push, encrypted for that one phone (RFC 8291). The fixed reminders still send an empty push and use `/next`.
+- The words travel inside the push, encrypted for that one phone (RFC 8291). Weigh-in and photo reminders still use empty pushes and `/next`. Missed-workout, phase-change and mixed contextual reminders are encrypted, with only general wording in the readable slot.
 - `/drift` accepts numbers and yes/no values only. Food names, weights and photos have no place in it.
 - The rules between `drift:start` and `drift:end` are the same function as `drift.js` in `cut-tracker`. Change both, and keep `tests/drift-cases.json` the same in both repos.
 
@@ -62,3 +62,11 @@ quota counters expire as previously configured and still count toward the shared
 photo budget while present. Photo reading is unchanged. The Worker no longer
 advertises the ask capability. A future safe wording design requires separate
 approval and fresh explicitly scoped consent.
+
+
+## 3.2.3 build 1 — reminder safety
+
+- Smart Drift opt-out stores a 48-hour ordering marker under an account hash, accepts authenticated opt-out even during a coach pause, and rejects stale/tied opt-in with HTTP 409. Permission revocation removes the corresponding saved module fields; the sender checks permissions and the marker again before dispatch.
+- Workout and phase context stay inside the encrypted push. Older phones or unusable keys get a general reminder, not personal wording. Weigh-in, photo and test behavior remain as before.
+- Account removal uses bounded scans and account-bound opaque continuations in existing KV. It retains the profile until final success.
+- KV is eventually consistent, not a distributed lock. One stale alert is possible while a permission or opt-out change propagates. Older clients' opt-out timestamps use server time; a fast phone may still admit a late opt-in. Existing clients stop after 40 cleanup rounds, so exceptional very large accounts require a later app correction. Older contextual slots expire within their existing 65-minute TTL.
