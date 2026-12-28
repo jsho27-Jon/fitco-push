@@ -130,7 +130,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'3.2.3',build:1,can:CAN});
+        if(path==='/version')return json({service:'fitco-push',version:'3.2.4',build:1,can:CAN});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -201,14 +201,35 @@ export default {
   },
   async scheduled(event,env,ctx){
     if(!env.PUSH)return;
-    let cursor;
-    do{
-      const page=await env.PUSH.list({prefix:'sub:',cursor});
-      for(const k of page.keys)ctx.waitUntil(checkOne(env,k.name).catch(e=>console.error('Reminder failure',cut(e?.name,50))));
-      cursor=page.list_complete?null:page.cursor;
-    }while(cursor)
-    // The time and time zone sit next to each name, so a check that is not due costs no read.
-    for await(const {name,metadata} of listed(env,'drift:'))if(driftDue(metadata))ctx.waitUntil(checkDrift(env,name).catch(e=>console.error('Drift failure',cut(e?.name,50))));
+    // One invocation owns its diagnostic/sent snapshots and VAPID signatures.
+    // No mutable state is shared across invocations or isolates.
+    const tick={at:Date.now(),attempts:new Map(),sent:new Map(),plans:[],dead:new Set(),clocks:new Map(),jwt:new Map(),ordinary:[]};
+    const jobs=[];
+    try{
+      let cursor,scanError=null;
+      try{
+        do{
+          const page=await env.PUSH.list({prefix:'sub:',cursor});
+          for(const k of page.keys)jobs.push(checkOne(env,k.name,tick).catch(e=>console.error('Reminder failure',cut(e?.name,50))));
+          cursor=page.list_complete?null:page.cursor;
+        }while(cursor)
+      }catch(e){scanError=e}
+      // Normal and Smart Drift work starts first and has independent capacity.
+      // Do not wait for an unrelated slow provider response before nudges start.
+      // The time and time zone sit next to each name, so a check that is not due costs no read.
+      try{for await(const {name,metadata} of listed(env,'drift:'))if(driftDue(metadata))tick.ordinary.push(checkDrift(env,name,tick).catch(e=>console.error('Drift failure',cut(e?.name,50))))}
+      catch(e){scanError??=e}
+      await Promise.all(jobs);
+      await sendNudges(env,tick);
+      if(scanError)throw scanError;
+    }finally{
+      // A failed list/read cannot leave already-started delivery work unobserved.
+      await Promise.all(jobs);await Promise.all(tick.ordinary);
+      const writes=[];
+      for(const [key,state] of tick.sent)if(state.changed)writes.push(env.PUSH.put('sent:'+key,JSON.stringify(state.sent),{expirationTtl:DAY_TTL}));
+      for(const [key,result] of tick.attempts)writes.push(env.PUSH.put(key,JSON.stringify(result),{expirationTtl:LOG_TTL}));
+      await Promise.all(writes.map(p=>p.catch(e=>console.error('Reminder status write failed',cut(e?.name,50)))));
+    }
   }
 };
 
@@ -241,7 +262,22 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
     if(!b.settings || typeof b.settings!=='object')return invalid('Missing settings.');
     // An older open tab does not know the new controls. Preserve this account's choices.
     const old=rec?.email===email?rec.settings:{};
-    const settings=clean({workout:old?.workout,phase:old?.phase,nudges:old?.nudges,...b.settings});
+    const explicit=Object.hasOwn(b.settings,'nudges');
+    if(explicit&&!Array.isArray(b.settings.nudges))return invalid('Check the reminder list.');
+    const zoneOK=typeof b.tz==='string'&&validTz(b.tz);
+    // No guessed zone can expire an enabled nudge. An explicit [] still cancels.
+    // A legacy client omitting the entire list and zone keeps the known zone.
+    const nudgeInput=explicit?b.settings.nudges:old?.nudges;
+    const retainedZone=!explicit&&b.tz==null&&typeof rec?.tz==='string'&&validTz(rec.tz)?rec.tz:null;
+    if(nudgeInput?.length&&!zoneOK&&!retainedZone)return invalid('Reminder time zone could not be verified.');
+    const tz=zoneOK?b.tz:retainedZone||'America/Chicago';
+    let expired;
+    if(explicit&&nudgeInput.length){
+      const at=Date.now(),clock=nudgeClock(tz,at);
+      if(!clock)return invalid('Reminder time zone could not be verified.');
+      expired=n=>onceExpired(n,clock,at);
+    }
+    const settings=clean({workout:old?.workout,phase:old?.phase,nudges:old?.nudges,...b.settings},expired);
     settings.weigh.on&&=weigh;settings.photo.on&&=photo;
     settings.workout.on&&=workout;settings.phase.on&&=phase;
     const done={...(rec?.done||{}),...pickDone(b.done)};
@@ -251,7 +287,7 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
       done.workoutDays=recentWorkouts(b.done.workoutDays);
       delete done.workout;
     }else if(validDate(b.done?.workout))done.workoutDays=recentWorkouts([...(done.workoutDays||[]),b.done.workout]);
-    const next={sub:{endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}},email,settings,tz:validTz(b.tz)?b.tz:'America/Chicago',done,sent:rec?.sent||{}};
+    const next={sub:{endpoint,keys:{p256dh:keys.p256dh,auth:keys.auth}},email,settings,tz,done,sent:rec?.sent||{}};
     if(!rec||['email','settings','tz','done','sub'].some(p=>JSON.stringify(rec[p])!==JSON.stringify(next[p])))await env.PUSH.put(k,JSON.stringify({...next,updated:Date.now()}));
     return [{ok:true,can:CAN},200];
   }
@@ -277,11 +313,11 @@ async function pushRecord(env,b,path,email,f,endpoint,k){
 }
 /* sealed: the text travels inside the push, encrypted for this one phone. Used for anything personal, and when two
    reminders are due together, so neither can take the other's place. Otherwise the push is empty and the phone asks /next. */
-async function deliver(env,key,rec,msg,sealed=false,{contextual=false,guard}={}){
+async function deliver(env,key,rec,msg,sealed=false,{contextual=false,guard,tick}={}){
   // Only contextual reminders need a safe readable fallback for old phones.
   if(!sealed||contextual)await env.PUSH.put('next:'+key,JSON.stringify(contextual?{title:'The Fit Company',body:'Open the app to see your reminder.',url:APP_URL,tag:'fitco'}:msg),{expirationTtl:3900});
   let result;
-  try{const r=await sendPush(env,rec.sub,sealed?msg:null,{contextual,guard});result={at:Date.now(),status:r.status,ok:r.ok}}
+  try{const r=await sendPush(env,rec.sub,sealed?msg:null,{contextual,guard,tick});result={at:Date.now(),status:r.status,ok:r.ok}}
   catch(error){
     // Keep diagnostics in Worker logs. Never store endpoints, auth headers, tokens or keys.
     const diagnostic=String(error?.message||'No message')
@@ -290,8 +326,11 @@ async function deliver(env,key,rec,msg,sealed=false,{contextual=false,guard}={})
     console.error('Reminder delivery failed',String(error?.name||'Error').slice(0,32),diagnostic);
     result={at:Date.now(),status:0,ok:false}
   }
-  if([404,410].includes(result.status))await env.PUSH.delete(key);
-  await env.PUSH.put((msg.tag==='fitco-support'?'support-attempt:':'attempt:')+key,JSON.stringify(result),{expirationTtl:LOG_TTL});
+  if([404,410].includes(result.status)){if(tick)tick.dead.add(key);await env.PUSH.delete(key)}
+  const attempt=(msg.tag==='fitco-support'?'support-attempt:':'attempt:')+key;
+  // Diagnostics do not interrupt another notification or its claim/receipt.
+  if(tick){if(!tick.attempts.has(attempt)||tick.attempts.get(attempt).at<=result.at)tick.attempts.set(attempt,result)}
+  else await env.PUSH.put(attempt,JSON.stringify(result),{expirationTtl:LOG_TTL});
   return result;
 }
 function isQuiet(s,mins){
@@ -300,7 +339,7 @@ function isQuiet(s,mins){
   const a=hm(s.quiet.start), b=hm(s.quiet.end);
   return a<b ? mins>=a && mins<b : a>b && (mins>=a || mins<b);
 }
-async function checkOne(env,key){
+async function checkOne(env,key,tick){
   const rec=await env.PUSH.get(key,'json');
   if(!rec?.settings||!pushEndpoint(rec.sub?.endpoint))return;
   const f=rec.email ? await getFlags(env,rec.email) : {};
@@ -310,7 +349,16 @@ async function checkOne(env,key){
   const [ack,w,p]=await Promise.all([env.PUSH.get('sent:'+key,'json'),env.PUSH.get('done:weigh:'+key),env.PUSH.get('done:photo:'+key)]);
   const sent=ack||rec.sent||{}, done=rec.done||{},due=[];
   const allowed=(k)=>!rec.email||can(env,rec.email,f,k); // Legacy subscriptions link on next account sync.
-  if(rec.email&&enhanced(f,'coachNudge')&&s.nudges?.length)await sendNudges(env,key,rec,sent,{date,mins,dow});
+  const state={sent,changed:false};
+  tick.sent.set(key,state);
+  if(rec.email&&enhanced(f,'coachNudge')&&s.nudges?.length){
+    if(!tick.clocks.has(rec.tz))tick.clocks.set(rec.tz,nudgeClock(rec.tz,tick.at));
+    const clock=tick.clocks.get(rec.tz);
+    if(clock){
+      const nudges=nudgesDue(s.nudges,clock,tick.at).filter(n=>sent['n:'+n.id]!==n.day);
+      if(nudges.length)tick.plans.push({key,rec,state,nudges,clock});
+    }
+  }
   const eligible=(k,t,d)=>mins>=hm(t)&&mins<hm(t)+60&&sent[k]!==date&&!(s.skipIfDone&&(d===date||done[k]===date));
   if(allowed('weight')&&s.weigh.on&&s.weigh.days.includes(dow)&&eligible('weigh',s.weigh.time,w))
     due.push(['weigh',{title:'Time to weigh in',body:'Fasted, after the bathroom, before food.',url:APP_URL+'#remind=weigh',tag:'fitco-weigh'}]);
@@ -325,7 +373,10 @@ async function checkOne(env,key){
   if(rec.email&&allowed('nutrition')&&s.phase?.on&&eligible('phase',s.phase.time)&&s.phase.dates.includes(shiftDate(date,1)))
     due.push(['phase',{title:'Diet phase changes tomorrow',body:'Review your calorie and macro targets for tomorrow.',url:APP_URL+'#remind=phase',tag:'fitco-phase'}]);
   if(!due.length)return;
-  const recovery=enhanced(f,'reminderRecovery');
+  tick.ordinary.push(sendFixed(env,key,rec,f,due,date,state,tick).catch(e=>console.error('Reminder failure',cut(e?.name,50))));
+}
+async function sendFixed(env,key,rec,f,due,date,state,tick){
+  const recovery=enhanced(f,'reminderRecovery'),{sent}=state;
   const claim=uuid();
   if(recovery){
     const {accepted}=await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0])});
@@ -336,54 +387,137 @@ async function checkOne(env,key){
     {title:'Your reminders',body:due.map(([,m])=>m.title).join(' · '),url:due[0][1].url,tag:'fitco-summary'}:
     {title:'Weigh-in and progress photos',body:'Weigh in fasted, then front, side and back photos.',url:APP_URL+'#remind=weigh',tag:'fitco-both'};
   const contextual=due.some(([kind])=>kind==='workout'||kind==='phase');
-  const r=await deliver(env,key,rec,contextual?{...msg,own:true}:msg,contextual,{contextual});
-  if(recovery)await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0]),status:r.status});
+  const r=await deliver(env,key,rec,contextual?{...msg,own:true}:msg,contextual,{contextual,tick});
   // Retry only inside the original one-hour window at the next 15-minute tick.
-  if(r.ok){
-    for(const [k] of due)sent[k]=date;
-    await env.PUSH.put('sent:'+key,JSON.stringify(sent),{expirationTtl:DAY_TTL});
-  }
+  if(r.ok){for(const [k] of due)sent[k]=date;state.changed=true}
+  if(recovery)await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:due.map(x=>x[0]),status:r.status});
 }
 /* ---- Coaches Nudge: reminders a person wrote (switch: coachNudge) ----
    A nudge is {id,name,text,time,date} once, or {…,days} every week. Each one that is due is its own push with its own text and
-   tag. An occurrence is named by the nudge and the day it was meant for, so a retry, a clock change, a new time zone or midnight
-   can never send it twice or send a different one. */
-function cleanNudges(list){
+   tag. Its nominal day identifies the occurrence through retries, clock changes and midnight.
+   KV consistency and ambiguous provider replies still permit a rare repeat. */
+function cleanNudges(list,expired){
   const seen=new Set(),out=[];
   for(const x of Array.isArray(list)?list.slice(0,40):[]){
     const id=String(x?.id||''),name=cut(x?.name,40).trim(),time=String(x?.time||'');
     if(!/^[a-z0-9]{4,24}$/.test(id)||seen.has(id)||!name||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||x.on===false)continue;
     const days=[...new Set((Array.isArray(x.days)?x.days:[]).filter(d=>Number.isInteger(d)&&d>=0&&d<=6))].sort();
     if(!days.length&&!validDate(x.date))continue;
-    seen.add(id);out.push({id,name,text:cut(x.text,140).trim(),time,...(days.length?{days}:{date:x.date})});
+    const n={id,name,text:cut(x.text,140).trim(),time,...(days.length?{days}:{date:x.date})};
+    seen.add(id);if(expired?.(n))continue;out.push(n);
     if(out.length===20)break;
   }
   return out;
 }
-/* Due from its time until an hour later, also across midnight. */
-function nudgesDue(list,{date,mins,dow}){
-  const out=[];
-  for(const n of list)for(const back of [0,1]){
-    const day=shiftDate(date,-back),late=mins+back*1440-hm(n.time);
-    if(late<0||late>=60||(n.days?!n.days.includes((dow+7-back)%7):n.date!==day))continue;
-    out.push({...n,day});
-  }
-  return out;
+/* Native zoned calendar, UTC minute precision. Cache offsets by nominal date
+   and resolutions by date/time within this request or cron, never across ticks.
+   An undefined result is unknown; null means the nominal date was skipped. */
+const NUDGE_WINDOW=3600000, NUDGE_TICK_CAP=6, MINUTE=60000;
+function nudgeClock(tz,at){
+  if(typeof tz!=='string')return null;
+  try{
+    const format=new Intl.DateTimeFormat('en-US',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+    const civil=t=>{
+      const p=Object.fromEntries(format.formatToParts(new Date(t)).map(x=>[x.type,x.value]));
+      return Date.parse(p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute+':00Z');
+    };
+    const label=t=>new Date(civil(t)).toISOString().slice(0,10);
+    const date=label(at),days=[...new Set([date,shiftDate(date,-1),label(at-NUDGE_WINDOW+1)])];
+    return {civil,label,date,days,offsets:new Map(),resolved:new Map()};
+  }catch{return null}
 }
-async function sendNudges(env,key,rec,sent,now){
-  const due=nudgesDue(rec.settings.nudges,now).filter(n=>sent['n:'+n.id]!==n.day);
-  let changed=false;
-  for(const n of due){
-    const kind='n:'+n.id,claim=uuid();
-    if(!(await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind]})).accepted.length)continue;
-    const r=await deliver(env,key,rec,{title:n.name,body:n.text,url:APP_URL,tag:'nudge-'+n.id+'-'+n.day,own:true},true);
-    await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind],status:r.status});
-    if([404,410].includes(r.status))return;
-    if(r.ok){sent[kind]=n.day;changed=true}
+function nudgeOffsets(clock,day){
+  if(!clock.offsets.has(day)){
+    const midnight=Date.parse(day+'T00:00:00Z');
+    // Sample on either side of all normally representable UTC instants for the
+    // civil date, and at its UTC midday. Includes non-hour transitions.
+    const offsets=[...new Set([-36,12,60].map(h=>{
+      const at=midnight+h*NUDGE_WINDOW;
+      return clock.civil(at)-at;
+    }))];
+    clock.offsets.set(day,offsets.every(Number.isFinite)?offsets:[]);
   }
-  if(!changed)return;
-  for(const k of Object.keys(sent))if(k.startsWith('n:')&&sent[k]<shiftDate(now.date,-2))delete sent[k];
-  await env.PUSH.put('sent:'+key,JSON.stringify(sent),{expirationTtl:DAY_TTL});
+  return clock.offsets.get(day);
+}
+function resolveNudge(clock,day,time){
+  const key=day+'T'+time;
+  if(clock.resolved.has(key))return clock.resolved.get(key);
+  let result;
+  try{
+    const target=Date.parse(key+':00Z'),offsets=nudgeOffsets(clock,day);
+    const candidates=offsets.map(o=>target-o).sort((a,b)=>a-b);
+    const exact=candidates.find(t=>clock.civil(t)===target);
+    if(exact!==undefined)result=exact; // earlier fold
+    else if(candidates.length>1){
+      let lo=candidates[0],hi=candidates.at(-1);
+      if(clock.civil(lo)<target&&clock.civil(hi)>target){
+        // Forward transition: binary-search first actual minute after the gap.
+        while(hi-lo>MINUTE){
+          const mid=lo+Math.floor((hi-lo)/(2*MINUTE))*MINUTE;
+          if(clock.civil(mid)>=target)hi=mid;else lo=mid;
+        }
+        if(clock.civil(hi)>=target&&clock.civil(hi-MINUTE)<target)
+          result=clock.label(hi)===day?hi:null;
+      }
+    }
+  }catch{/* unknown is distinct from expired */}
+  clock.resolved.set(key,result);return result;
+}
+function onceExpired(n,clock,at){
+  if(n.days||n.date>clock.date)return false;
+  const start=resolveNudge(clock,n.date,n.time);
+  return start===null?n.date<clock.date:Number.isFinite(start)&&at>=start+NUDGE_WINDOW;
+}
+/* Due from the resolved instant until exactly one elapsed hour later. */
+function nudgesDue(list,clock,at){
+  const out=[];
+  for(const n of list)for(const day of clock.days){
+    if(n.days?!n.days.includes(new Date(day+'T00:00:00Z').getUTCDay()):n.date!==day)continue;
+    // Most configured times cannot be due. A gap resolves between the
+    // candidate instants; this cheap bound avoids resolving every nudge every tick.
+    const target=Date.parse(day+'T'+n.time+':00Z'),offsets=nudgeOffsets(clock,day);
+    if(!offsets.length||at<target-Math.max(...offsets)||at>=target-Math.min(...offsets)+NUDGE_WINDOW)continue;
+    const start=resolveNudge(clock,day,n.time);
+    if(Number.isFinite(start)&&at>=start&&at<start+NUDGE_WINDOW)out.push({...n,day,start});
+  }
+  return out.sort((a,b)=>a.start-b.start);
+}
+async function sendNudges(env,tick){
+  // Round robin over phones with due work; rotate the first phone each tick.
+  // At most six actual attempts per check, on the existing free KV service.
+  // No backlog: deferred work is reconsidered only while its original window is open.
+  const plans=tick.plans.sort((a,b)=>a.key.localeCompare(b.key)),count=plans.length;
+  if(!count)return;
+  const first=(Math.floor(tick.at/900000)*NUDGE_TICK_CAP)%count;
+  let remaining=NUDGE_TICK_CAP;
+  while(remaining>0&&plans.some(p=>p.nudges.length&&!tick.dead.has(p.key))){
+    for(let i=0;i<count&&remaining>0;i++){
+      const plan=plans[(first+i)%count];
+      if(tick.dead.has(plan.key)||!plan.nudges.length)continue;
+      const n=plan.nudges.shift(),{key,rec,state,clock}=plan,kind='n:'+n.id,claim=uuid();
+      if(state.sent[kind]===n.day||Date.now()>=n.start+NUDGE_WINDOW)continue;
+      try{
+        if(!(await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind]})).accepted.length)continue;
+        remaining--;
+        const guard=async()=>{
+          if(Date.now()>=n.start+NUDGE_WINDOW||Date.now()<n.start||tick.dead.has(key))return false;
+          const latest=await env.PUSH.get(key,'json');
+          if(latest?.email!==rec.email||latest?.tz!==rec.tz||!latest.settings||JSON.stringify(latest.sub)!==JSON.stringify(rec.sub))return false;
+          const f=await getFlags(env,rec.email);
+          if(f.workerControls===false||f.reminders===false||!enhanced(f,'coachNudge'))return false;
+          if(enhanced(f,'smartReminders')&&(latest.settings.snoozeUntil>Date.now()||latest.settings.quiet?.on&&isQuiet(latest.settings,localNow(latest.tz).mins)))return false;
+          const {day,start,...original}=n;
+          return latest.settings?.nudges?.some(x=>JSON.stringify(x)===JSON.stringify(original))&&Date.now()>=start&&Date.now()<start+NUDGE_WINDOW;
+        };
+        const r=await deliver(env,key,rec,{title:n.name,body:n.text,url:APP_URL,tag:'nudge-'+n.id+'-'+n.day,own:true},true,{guard,tick});
+        if(r.ok){
+          state.sent[kind]=n.day;state.changed=true;
+          for(const k of Object.keys(state.sent))if(k.startsWith('n:')&&state.sent[k]<shiftDate(clock.date,-2))delete state.sent[k];
+        }
+        await reminderRecord(env,key+':'+n.id,{now:Date.now(),claim,day:n.day,kinds:[kind],status:r.status});
+      }catch(e){console.error('Reminder failure',cut(e?.name,50))}
+    }
+  }
 }
 /* ---- Smart Drift: one look a day at whether something is off (switch: smartDrift) ----
    The app sends today's totals after a confirmed save: no names of foods, no weights, no photos, no Sheet. One record per
@@ -485,7 +619,7 @@ function driftDue(m){
   const late=localNow(m.tz).mins-hm(m.time);
   return late>=0&&late<60;
 }
-async function checkDrift(env,key){
+async function checkDrift(env,key,tick){
   // Always re-read marker and current permissions, including at dispatch.
   // Errors propagate to scheduled() and no notification is sent.
   const readCurrent=()=>serial(key,async()=>{
@@ -515,7 +649,7 @@ async function checkDrift(env,key){
     // OFF can run independently of the record's in-isolate queue.
     return rec.at>await offTime(env,key);
   };
-  const r=await deliver(env,rec.sub,phone,{title:msg.title,body:msg.body,url:APP_URL+'#remind='+msg.go,tag:'drift-'+date,own:true},true,{guard});
+  const r=await deliver(env,rec.sub,phone,{title:msg.title,body:msg.body,url:APP_URL+'#remind='+msg.go,tag:'drift-'+date,own:true},true,{guard,tick});
   await reminderRecord(env,key,{now:Date.now(),claim,day:date,kinds:['drift'],status:r.status});
   if(r.ok||[404,410].includes(r.status))await done(r.ok?'sent':'quiet');
 }
@@ -541,7 +675,7 @@ function validDate(v){
 const recentWorkouts=dates=>[...new Set(dates.filter(validDate))].sort().slice(-3);
 const shiftDate=(date,days)=>new Date(Date.parse(date+'T00:00:00Z')+days*86400000).toISOString().slice(0,10);
 /* ---- settings ---- */
-function clean(x) {
+function clean(x,expired) {
   x = x || {}; const w = x.weigh || {}, p = x.photo || {}, workout=x.workout||{}, phase=x.phase||{};
   const days=[...new Set((Array.isArray(workout.days)?workout.days:[]).filter(d=>Number.isInteger(d)&&d>=0&&d<=6))].sort();
   const dates=[...new Set((Array.isArray(phase.dates)?phase.dates:[]).filter(validDate))].sort();
@@ -552,7 +686,7 @@ function clean(x) {
     workout:{on:workout.on===true&&!!start&&days.length>0,time:t(workout.time,'08:00'),days,start},
     phase:{on:phase.on===true,time:t(phase.time,'18:00'),dates},
     quiet:{on:!!x.quiet?.on,start:t(x.quiet?.start,"22:00"),end:t(x.quiet?.end,"06:00")},snoozeUntil:Math.min(Date.now()+86400000,+x.snoozeUntil||0),skipIfDone: x.skipIfDone !== false,
-    ...(Array.isArray(x.nudges)?{nudges:cleanNudges(x.nudges)}:{}) };
+    ...(Array.isArray(x.nudges)?{nudges:cleanNudges(x.nudges,expired)}:{}) };
 }
 const pickDone = (d) => { const o = {}; for (const k of ['weigh', 'photo']) if (d && /^\d{4}-\d{2}-\d{2}$/.test(d[k] || '')) o[k] = d[k]; return o; };
 const hm = (s) => { const m = String(s).match(/^(\d{1,2}):(\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) : 0; };
@@ -568,10 +702,12 @@ function isPhotoDay(p, date) {
 }
 
 /* ---- Web Push with VAPID (no payload, so no message encryption is needed) ---- */
-async function sendPush(env, sub, msg,{contextual=false,guard}={}) {
+async function sendPush(env, sub, msg,{contextual=false,guard,tick}={}) {
   // Workers with our compatibility date reject redirect:error. Never forward credentials.
-  const k = await vapidKeys(env), aud = new URL(sub.endpoint).origin;
-  const jwt = await signJwt(k, { aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: CONTACT });
+  const k = await (tick?(tick.vapid??=vapidKeys(env)):vapidKeys(env)), aud = new URL(sub.endpoint).origin;
+  const sign=()=>signJwt(k,{aud,exp:Math.floor(Date.now()/1000)+12*3600,sub:CONTACT});
+  if(tick&&!tick.jwt.has(aud))tick.jwt.set(aud,sign());
+  const jwt=await (tick?tick.jwt.get(aud):sign());
   const headers = { Authorization: `vapid t=${jwt}, k=${k.publicKey}`, TTL: '3600', Urgency: 'normal' };
   let body;
   if(msg){try{body=await seal(sub.keys,JSON.stringify(msg))}catch(e){if(!contextual)throw e}}
