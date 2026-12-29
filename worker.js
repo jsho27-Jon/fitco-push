@@ -130,7 +130,7 @@ export default {
     try{
       if(path==='/')return new Response('ok',{headers:cors});
       if(req.method==='GET'){
-        if(path==='/version')return json({service:'fitco-push',version:'3.2.4',build:1,can:CAN});
+        if(path==='/version')return json({service:'fitco-push',version:'3.2.5',build:1,can:CAN});
         if(path==='/vapid')return json({publicKey:(await vapidKeys(env)).publicKey});
         if(path==='/next'){
           const endpoint=url.searchParams.get('endpoint');
@@ -571,17 +571,23 @@ const driftAllowed=(env,email,f)=>enhanced(f,'smartDrift')&&f.workerControls!==f
 async function driftSave(env,b,email,f){
   const key=await driftKey(email);
   if(b.on!==true){
-    // Own timestamp when supplied; legacy clients use server time. Serialize
-    // marker writes, not ON writes, so OFF need not wait for a stuck ON.
+    // New clients retain account-local OFF intent until an exact acknowledgment.
+    // The highest actual attempted ON time fences even a request whose response
+    // was lost or whose put has not finished. Legacy timestamps remain unchanged.
+    const durable=Object.hasOwn(b,'cancelId')||Object.hasOwn(b,'cancelThrough');
+    if(durable&&(b.on!==false||typeof b.cancelId!=='string'||b.cancelId.length<1||b.cancelId.length>80||/[^A-Za-z0-9_-]/.test(b.cancelId)||!(b.cancelThrough===0||validDriftTime(b.cancelThrough))))return invalid('Invalid Smart Drift cancellation.');
+    // Serialize marker writes, not ON writes, so OFF need not wait for a stuck ON.
     return serial(offKey(key),async()=>{
       const rec=await env.PUSH.get(key,'json');
       // Today's app sends no time with OFF. A fast phone's saved ON is then dated after the server's clock, so OFF must cover it.
-      const at=validDriftTime(b.at)?b.at:Math.max(Date.now(),validDriftTime(rec?.at)?rec.at:0);
+      const saved=validDriftTime(rec?.at)?rec.at:0;
+      const at=durable?Math.max(Date.now(),saved,b.cancelThrough):validDriftTime(b.at)?b.at:Math.max(Date.now(),saved);
       const prior=await offTime(env,key),latest=Math.max(at,prior);
       if(latest>prior)await env.PUSH.put(offKey(key),JSON.stringify({at:latest}),{expirationTtl:DRIFT_TTL});
       const now=await env.PUSH.get(key,'json');
       if(now&&(!validDriftTime(now.at)||now.at<=latest))await env.PUSH.delete(key);
-      return ok();
+      else if(durable&&now)return driftConflict(); // newer visible ON: retry, do not claim cancellation
+      return durable?[{ok:true,cancelId:b.cancelId,cancelledThrough:latest},200]:ok();
     });
   }
   if(!driftAllowed(env,email,f))return invalid('Smart Drift is turned off for this account.',403);
@@ -1028,7 +1034,8 @@ async function leave(env,b,email,admin){
     const mine=await driftKey(email);
     for(const key of [mine,offKey(mine),'drift-done:'+mine,'flags:'+email,'user:'+email])await call('delete',key);
     if(supplied&&saved)await call('delete',supplied);
-    return ok();
+    // Explicit terminal proof for updated clients; old clients still see ok:true.
+    return [{ok:true,more:false},200];
   });
 }
 async function adminInvite(env,b,who,f){
