@@ -137,7 +137,7 @@ test('L1-20/23: failures through a small cleanup never claim done, retry preserv
  let n=0;const methods=['get','put','delete','list'],orig=Object.fromEntries(methods.map(m=>[m,kv[m].bind(kv)]));for(const m of methods)kv[m]=async(...a)=>{if(++n===failAt)throw Error('synthetic single fault');return orig[m](...a)};
  const first=await w.call('/leave',{token:'cli',confirm:true});for(const m of methods)kv[m]=orig[m];
  if(first.s!==200)assert.ok(first.s>=400);else assert.equal([...kv.m.keys()].filter(k=>k.endsWith('own')).length,0);
- const r=await w.call('/leave',{token:'cli',confirm:true});assert.deepEqual(r.j,{ok:true});
+ const r=await w.call('/leave',{token:'cli',confirm:true});assert.deepEqual(r.j,{ok:true,more:false});
  for(const p of ['sub:','inv:','log:']){assert.ok(kv.m.has(p+'other'));assert.ok(!kv.m.has(p+'own'))}
  }
 });
